@@ -1,0 +1,2365 @@
+/*
+ * ============================================================================
+ *  OLLOHYOR STUDY COMPANION OS — ESP32 + 1.8" ST7735 TFT + SD + Sensors + RTC
+ * ============================================================================
+ *  Hardware:
+ *    - ESP32 DevKit (30-pin or 38-pin)
+ *    - 1.8" TFT Display (ST7735, 128x160) with integrated MicroSD slot
+ *    - BME280 (Temperature, Humidity, Pressure — I2C 0x76 or 0x77)
+ *    - BH1750 (Ambient Light Lux — I2C 0x23 or 0x5C)
+ *    - ZS-042 DS3231 RTC Module (Real-Time Clock — I2C 0x68)
+ *    - Analog 2-Axis Joystick + Push Button (X, Y, SW)
+ *
+ *  Required Arduino IDE Libraries (Sketch -> Include Library -> Manage Libraries):
+ *    1. Adafruit GFX Library          (by Adafruit)  [+ Adafruit BusIO]
+ *    2. Adafruit ST7735 and ST7789    (by Adafruit)
+ *    3. Adafruit BME280 Library       (by Adafruit)  [+ Adafruit Unified Sensor]
+ *    4. BH1750                        (by Christopher Laws)
+ *    5. RTClib                        (by Adafruit)
+ *  Built-in ESP32 Core Libraries used: Wire, SPI, SD, FS, Preferences, math.h
+ *
+ *  Serial Monitor Time Sync (115200 baud):
+ *    Send:  TIME YYYY-MM-DD HH:MM:SS   (e.g. TIME 2026-11-30 08:25:00)
+ * ============================================================================
+ */
+
+#include <Arduino.h>
+#include <esp_system.h>
+#include <Wire.h>
+#include <SPI.h>
+#include <FS.h>
+#include <SD.h>
+#include <Preferences.h>
+#include <math.h>
+
+#include <Adafruit_GFX.h>
+#include <Adafruit_ST7735.h>
+#include <Adafruit_Sensor.h>
+#include <Adafruit_BME280.h>
+#include <BH1750.h>
+#include <RTClib.h>
+
+#ifndef M_PI
+#define M_PI 3.14159265358979323846
+#endif
+
+// ============================================================================
+//  USER CONFIGURATION & PINOUT
+// ============================================================================
+// Display ST7735 Tab Color:
+//   Try INITR_BLACKTAB first (most common 1.8" TFT w/ SD).
+//   If colors look swapped (red<->blue) or pixels clip, try INITR_GREENTAB or INITR_REDTAB.
+#define TFT_INIT_TAB   INITR_BLACKTAB
+#define TFT_ROTATION   1      // 1 = Landscape (160x128), 3 = Flipped 180 deg Landscape
+
+// SPI Bus (VSPI hardware pins on ESP32)
+#define PIN_SPI_SCK    18
+#define PIN_SPI_MISO   19     // Connect to SD_MISO (TFT doesn't use MISO)
+#define PIN_SPI_MOSI   23     // Connect to both TFT_SDA(MOSI) and SD_MOSI
+
+// TFT Control Pins (matched to Ollohyor's hardware wiring)
+#define PIN_TFT_CS     13
+#define PIN_TFT_DC     14
+#define PIN_TFT_RST    26
+
+// MicroSD Card Pin (on back of 1.8" TFT)
+#define PIN_SD_CS       5
+
+// I2C Bus (shared by BME280, BH1750, ZS-042 DS3231 RTC)
+#define PIN_I2C_SDA    21
+#define PIN_I2C_SCL    22
+
+// Analog Joystick Pins (X & Y on ADC1, SW on GPIO with internal pull-up)
+#define PIN_JOY_X      34
+#define PIN_JOY_Y      35
+#define PIN_JOY_SW     27
+
+// Flip joystick axis polarity if mounted rotated
+#define JOY_INVERT_X   false
+#define JOY_INVERT_Y   false
+
+// Elevation calibration for BME280 barometric pressure (in meters above sea level)
+//   0.0f   = use raw station pressure bounds (940 - 1045 hPa)
+//   455.0f = e.g., Tashkent; converts reading to sea-level hPa (normal 985 - 1035 hPa)
+#define LOCAL_ALTITUDE_M  0.0f
+
+// Passive/active buzzer pin (set to -1 to mute/disable)
+#define PIN_BUZZER     25
+
+// Screen geometry (160x128 landscape)
+#define SCREEN_W       160
+#define SCREEN_H       128
+
+// ============================================================================
+//  COSMIC PURPLE COLOR PALETTE (RGB565)
+// ============================================================================
+#define COL_BG          0x0803  // Deep cosmic purple-black (#080018)
+#define COL_PANEL       0x1845  // Dark nebula card (#180828)
+#define COL_PANEL_HI    0x30AC  // Selected purple card (#301460)
+#define COL_PURPLE      0x919F  // Main Cosmic Purple (#9030FF)
+#define COL_PURPLE_LT   0xC3FF  // Bright Lavender (#C07EFF)
+#define COL_PURPLE_DK   0x4810  // Deep Royal Purple (#480080)
+#define COL_WHITE       0xFFFF
+#define COL_OFFWHITE    0xDEDB
+#define COL_GRAY        0x8410  // Neutral muted gray (for Pomodoro secondary UI)
+#define COL_DARK_GRAY   0x4208  // Subtle dark gray dividers
+#define COL_BLACK       0x0000
+
+// Sensor & Accent Colors (4 distinct colors for 4 Environment Monitor cards)
+#define COL_TEMP        0xFC64  // Warm Coral / Orange
+#define COL_HUMID       0x07FF  // Electric Aqua / Cyan
+#define COL_PRESS       0xF81F  // Neon Magenta / Violet
+#define COL_LUX         0xFFE0  // Solar Amber / Gold
+
+// Status & Schedule Colors
+#define COL_OK          0x2FE8  // Mint Green
+#define COL_WARN        0xFD20  // Amber Warning
+#define COL_ALERT       0xF986  // Coral Red Alert
+#define COL_TAG_GREEN   0x4E68  // Schedule Green tag
+#define COL_TAG_BLUE    0x3B9F  // Schedule Blue tag
+#define COL_TAG_ORANGE  0xFC62  // Schedule Orange tag
+
+// ============================================================================
+//  DATA STRUCTURES & ENUMS (Declared before functions for Arduino IDE safety)
+// ============================================================================
+enum AppState {
+  STATE_LANDING = 0,
+  STATE_MAIN_MENU,
+  STATE_STUDY_PLACE,
+  STATE_POMODORO_SETUP,
+  STATE_POMODORO_RUN,
+  STATE_POMODORO_DONE,
+  STATE_HISTORY,
+  STATE_SCHEDULE
+};
+
+enum JoyDir {
+  JOY_NONE = 0,
+  JOY_UP,
+  JOY_DOWN,
+  JOY_LEFT,
+  JOY_RIGHT
+};
+
+enum StudyStatus {
+  STATUS_OK = 0,
+  STATUS_WARN,
+  STATUS_BAD
+};
+
+struct Star {
+  int16_t x;
+  int16_t y;
+  uint8_t sizeType;   // 0=1px, 1=2x2, 2=3px plus, 3=5px sparkle
+  uint8_t colorIdx;
+  uint8_t phase;
+  uint8_t speed;
+};
+
+struct AccretionParticle {
+  float angle;
+  float radius;
+  float speed;
+  uint8_t colorIdx;
+};
+
+struct EnvReading {
+  float tempC;
+  float humidity;
+  float pressureHpa;
+  float lux;
+  bool bmeValid;
+  bool bhValid;
+  unsigned long lastReadMs;
+};
+
+struct StudyEvalItem {
+  const char* label;
+  char valueStr[16];
+  char advice[42];
+  StudyStatus status;
+  uint16_t accentColor;
+};
+
+struct StudyReport {
+  StudyEvalItem items[4];
+  uint8_t score;
+  uint8_t issueCount;
+  bool scanned;
+  char overallLabel[22];
+};
+
+struct PomoHistoryData {
+  uint32_t totalFocusMin;
+  uint32_t totalRelaxMin;
+  uint32_t totalCycles;
+  uint32_t todayFocusMin;
+  uint32_t todayCycles;
+  uint32_t lastDayKey;   // YYYYMMDD
+};
+
+enum CourseTag {
+  TAG_GREEN = 0,
+  TAG_BLUE,
+  TAG_ORANGE
+};
+
+struct ClassSlot {
+  uint8_t startHour;
+  uint8_t startMin;
+  uint8_t endHour;
+  uint8_t endMin;
+  const char* title;
+  const char* room;
+  CourseTag tag;
+};
+
+// ============================================================================
+//  OLLOHYOR'S UNIVERSITY SCHEDULE (Mon-Thu classes; Fri, Sat, Sun Day Off)
+// ============================================================================
+const ClassSlot MON_CLASSES[] = {
+  {13, 30, 14, 25, "Basics of Machines Drw.", "B2-206", TAG_GREEN},
+  {14, 30, 15, 25, "Basics of Machines Drw.", "B2-206", TAG_GREEN},
+  {15, 30, 16, 25, "Linear Algebra",          "B2-305", TAG_GREEN},
+  {16, 30, 17, 25, "Linear Algebra",          "B2-305", TAG_GREEN}
+};
+
+const ClassSlot TUE_CLASSES[] = {
+  {10, 30, 11, 25, "Computer Programming 1",  "B1-214", TAG_ORANGE},
+  {11, 30, 12, 25, "Computer Programming 1",  "B1-214", TAG_ORANGE},
+  {13, 30, 14, 25, "Electrical & Electronic", "B2-205", TAG_GREEN},
+  {14, 30, 15, 25, "Electrical & Electronic", "B2-205", TAG_GREEN},
+  {15, 30, 16, 25, "Electrical & Electronic", "B1-CH",  TAG_ORANGE},
+  {16, 30, 17, 25, "Electrical & Electronic", "B1-CH",  TAG_ORANGE}
+};
+
+const ClassSlot WED_CLASSES[] = {
+  {13, 30, 14, 25, "Engineering Mechanics 1", "B2-109", TAG_BLUE},
+  {14, 30, 15, 25, "Engineering Mechanics 1", "B2-109", TAG_BLUE},
+  {15, 30, 16, 25, "Basics of Machines Drw.", "B2-B01", TAG_BLUE},
+  {16, 30, 17, 25, "Basics of Machines Drw.", "B2-B01", TAG_BLUE}
+};
+
+const ClassSlot THU_CLASSES[] = {
+  { 8, 30,  9, 25, "Computer Programming 1",  "B2-305", TAG_GREEN},
+  { 9, 30, 10, 25, "Computer Programming 1",  "B2-305", TAG_GREEN},
+  {10, 30, 11, 25, "Linear Algebra",          "B2-307", TAG_BLUE},
+  {11, 30, 12, 25, "Linear Algebra",          "B2-307", TAG_BLUE},
+  {13, 30, 14, 25, "Computer Programming 1",  "B1-214", TAG_ORANGE},
+  {14, 30, 15, 25, "Computer Programming 1",  "B1-214", TAG_ORANGE},
+  {15, 30, 16, 25, "Engineering Mechanics 1", "B2-B11", TAG_GREEN},
+  {16, 30, 17, 25, "Engineering Mechanics 1", "B2-B11", TAG_GREEN}
+};
+
+// Tab order: 0=MON, 1=TUE, 2=WED, 3=THU, 4=FRI, 5=SAT, 6=SUN
+const char* const TAB_DAYS[7]    = {"MON", "TUE", "WED", "THU", "FRI", "SAT", "SUN"};
+const char* const FULL_DAYS[7]   = {"Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"};
+const char* const SHORT_DAYS[7]  = {"Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"};
+const char* const MONTH_NAMES[12]= {"Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"};
+
+// Motivating quotes for Ollohyor's Landing Page (random every boot!)
+const char* const QUOTES[] = {
+  "Try your best as always",
+  "Trust the process",
+  "Small steps, big results",
+  "Stay focused & curious",
+  "Discipline beats mood",
+  "Future you says thanks",
+  "Progress over perfection",
+  "Do it for your dreams",
+  "Consistency builds giants",
+  "Make today count"
+};
+const uint8_t NUM_QUOTES = sizeof(QUOTES) / sizeof(QUOTES[0]);
+
+// ============================================================================
+//  HARDWARE & GLOBAL STATE OBJECTS
+// ============================================================================
+Adafruit_ST7735 tft = Adafruit_ST7735(PIN_TFT_CS, PIN_TFT_DC, PIN_TFT_RST);
+GFXcanvas16 canvas(SCREEN_W, SCREEN_H);
+
+Adafruit_BME280 bme;
+BH1750 lightMeter;
+RTC_DS3231 rtc;
+Preferences prefs;
+
+bool rtcOK = false;
+bool bmeOK = false;
+bool bhOK  = false;
+bool sdOK  = false;
+
+AppState appState = STATE_LANDING;
+EnvReading envData = {22.0f, 45.0f, 1013.0f, 400.0f, false, false, 0};
+
+// Soft-clock fallback if DS3231 isn't plugged in yet
+DateTime softClockBase(2026, 11, 30, 8, 25, 0);
+unsigned long softClockBootMs = 0;
+
+// Landing page animations
+#define NUM_LANDING_STARS 44
+Star landingStars[NUM_LANDING_STARS];
+uint8_t currentQuoteIdx = 0;
+unsigned long lastQuoteSwitchMs = 0;
+
+// Main menu vertical scrolling state
+// Focus stops: 0=SpiralGalaxy, 1=EnvMonitor, 2=StudyPlace, 3=Pomodoro, 4=History, 5=Schedule, 6=BackToStars
+int8_t menuFocus = 0;
+float scrollY = 0.0f;
+float targetScrollY = 0.0f;
+#define NUM_BH_PARTICLES 22
+AccretionParticle bhParticles[NUM_BH_PARTICLES];
+#define NUM_MENU_STARS 20
+Star menuStars[NUM_MENU_STARS];
+uint16_t galaxyBg[SCREEN_W * SCREEN_H];
+
+// Joystick input & calibration
+int joyCenterX = 2048;
+int joyCenterY = 2048;
+int joyLastRawX = 2048;
+int joyLastRawY = 2048;
+bool joySwHeld = false;
+const int JOY_DEADZONE = 680;
+JoyDir lastJoyDir = JOY_NONE;
+unsigned long lastJoyRepeatMs = 0;
+bool btnWasPressed = false;
+bool btnLongHandled = false;
+unsigned long btnPressStartMs = 0;
+const unsigned long LONG_PRESS_MS = 700;
+
+// Optional USB Serial remote navigation & live dashboard telemetry
+JoyDir serialNavDir = JOY_NONE;
+bool serialNavClick = false;
+bool serialNavLong  = false;
+unsigned long lastTelemMs = 0;
+
+// Study Place scanner state
+bool studyScanning = false;
+unsigned long studyScanStartMs = 0;
+const unsigned long STUDY_SCAN_DURATION_MS = 2400;
+float scanSumTemp = 0, scanSumHum = 0, scanSumPres = 0, scanSumLux = 0;
+uint16_t scanSamples = 0;
+unsigned long lastScanSampleMs = 0;
+int8_t studyScrollIdx = 0;
+int8_t studyFocusBtn = 0; // 0=list/scroll, 1=RESCAN, 2=BACK
+StudyReport studyReport;
+float baselinePressure = -1.0f;
+
+// Pomodoro state
+int16_t pomoFocusMin = 25;
+int16_t pomoRelaxMin = 5;
+int8_t  pomoCycles   = 4;
+int8_t  pomoSetupFocus = 0; // 0=FocusCircle, 1=RelaxCircle, 2=Cycles, 3=START, 4=BACK
+bool    pomoEditMode   = false;
+
+bool    pomoIsFocusPhase = true;
+int8_t  pomoCurrentCycle = 1;
+bool    pomoPaused       = false;
+int8_t  pomoPauseChoice  = 0; // 0=RESUME, 1=QUIT
+uint32_t pomoPhaseTotalSec = 0;
+uint32_t pomoRemainingSec  = 0;
+unsigned long pomoLastTickMs = 0;
+unsigned long pomoBannerUntilMs = 0;
+char pomoBannerText[26] = "";
+unsigned long pomoDoneStartMs = 0;
+
+// History state
+PomoHistoryData historyData = {0, 0, 0, 0, 0, 0};
+int8_t historyFocusBtn = 0;    // 0=BACK, 1=RESET
+bool   historyConfirmReset = false;
+
+// Schedule state
+int8_t schedTab = 0;           // 0=MON..6=SUN
+int8_t schedScroll = 0;
+
+// Periodic SD logging
+unsigned long lastSdEnvLogMs = 0;
+
+// ============================================================================
+//  FORWARD DECLARATIONS (Arduino IDE clean compilation)
+// ============================================================================
+void beepTone(uint16_t freq, uint16_t durMs);
+void initSensors();
+void updateSensors(bool forceNow);
+DateTime getNow();
+uint32_t makeDayKey(const DateTime& dt);
+void handleSerialCommands();
+void emitDashboardTelemetry(unsigned long nowMs);
+void calibrateJoystick();
+void pollJoystick(JoyDir& dirPulse, bool& shortClick, bool& longPress);
+void initStarfield();
+void initGalaxyHero();
+void loadHistory();
+void saveHistory();
+void appendPomoCsvToSD(uint16_t focusMin, uint16_t relaxMin, uint8_t cyclesDone);
+void appendEnvCsvToSD(const char* sourceTag);
+void startStudyScan();
+void evaluateStudyPlace(float t, float h, float p, float l);
+void startPomodoroSession();
+void getDaySchedule(int8_t tabIdx, const ClassSlot*& outList, uint8_t& outCount);
+
+void drawCenteredText(const char* txt, int16_t cx, int16_t y, uint8_t sz, uint16_t col);
+void drawCenteredWrappedText(const char* txt, int16_t cx, int16_t y, uint8_t maxChars, uint8_t sz, uint16_t col, int16_t lineStep);
+void renderLanding(unsigned long nowMs);
+void renderMainMenu(unsigned long nowMs);
+void renderStudyPlace(unsigned long nowMs);
+void renderPomodoroSetup(unsigned long nowMs);
+void renderPomodoroRun(unsigned long nowMs);
+void renderPomodoroDone(unsigned long nowMs);
+void renderHistory(unsigned long nowMs);
+void renderSchedule(unsigned long nowMs);
+
+// ============================================================================
+//  UTILITY HELPERS
+// ============================================================================
+void beepTone(uint16_t freq, uint16_t durMs) {
+#if PIN_BUZZER >= 0
+  tone(PIN_BUZZER, freq, durMs);
+#else
+  (void)freq;
+  (void)durMs;
+#endif
+}
+
+uint16_t scaleRGB565(uint16_t col, uint8_t brightness255) {
+  uint16_t r = ((col >> 11) & 0x1F) * brightness255 / 255;
+  uint16_t g = ((col >> 5)  & 0x3F) * brightness255 / 255;
+  uint16_t b = (col & 0x1F)         * brightness255 / 255;
+  return (r << 11) | (g << 5) | b;
+}
+
+uint16_t starPaletteColor(uint8_t idx) {
+  switch (idx % 6) {
+    case 0: return COL_WHITE;
+    case 1: return COL_PURPLE_LT;
+    case 2: return COL_LUX;       // Gold
+    case 3: return COL_HUMID;     // Cyan
+    case 4: return COL_PRESS;     // Soft magenta
+    default: return COL_PURPLE;
+  }
+}
+
+void drawCenteredText(const char* txt, int16_t cx, int16_t y, uint8_t sz, uint16_t col) {
+  int16_t len = (int16_t)strlen(txt);
+  int16_t w = len * 6 * sz;
+  canvas.setTextSize(sz);
+  canvas.setTextColor(col);
+  canvas.setCursor(cx - (w / 2), y);
+  canvas.print(txt);
+}
+
+void drawCenteredWrappedText(const char* txt, int16_t cx, int16_t y, uint8_t maxChars, uint8_t sz, uint16_t col, int16_t lineStep) {
+  char line1[40] = "";
+  char line2[40] = "";
+  int16_t len = (int16_t)strlen(txt);
+  if (len <= (int16_t)maxChars) {
+    drawCenteredText(txt, cx, y + (lineStep / 2) - 2, sz, col);
+    return;
+  }
+  int16_t split = maxChars;
+  while (split > 0 && txt[split] != ' ') {
+    split--;
+  }
+  if (split <= 0) split = maxChars;
+  if (split >= (int16_t)sizeof(line1)) split = sizeof(line1) - 1;
+  strncpy(line1, txt, split);
+  line1[split] = '\0';
+  const char* rest = txt + split;
+  while (*rest == ' ') rest++;
+  strncpy(line2, rest, sizeof(line2) - 1);
+  line2[sizeof(line2) - 1] = '\0';
+
+  drawCenteredText(line1, cx, y, sz, col);
+  drawCenteredText(line2, cx, y + lineStep, sz, col);
+}
+
+// ============================================================================
+//  TIME & RTC HELPERS
+// ============================================================================
+DateTime getNow() {
+  if (rtcOK) {
+    DateTime dt = rtc.now();
+    // Sanity check in case of I2C glitch
+    if (dt.year() >= 2024 && dt.year() <= 2099) {
+      return dt;
+    }
+  }
+  uint32_t elapsedSec = (millis() - softClockBootMs) / 1000UL;
+  return softClockBase + TimeSpan((int32_t)elapsedSec);
+}
+
+uint32_t makeDayKey(const DateTime& dt) {
+  return (uint32_t)dt.year() * 10000UL + (uint32_t)dt.month() * 100UL + (uint32_t)dt.day();
+}
+
+void handleSerialCommands() {
+  if (!Serial.available()) return;
+  String line = Serial.readStringUntil('\n');
+  line.trim();
+  if (line.startsWith("TIME ")) {
+    // Format: TIME YYYY-MM-DD HH:MM:SS
+    int y, m, d, hh, mm, ss;
+    if (sscanf(line.c_str() + 5, "%d-%d-%d %d:%d:%d", &y, &m, &d, &hh, &mm, &ss) == 6) {
+      DateTime newTime(y, m, d, hh, mm, ss);
+      if (rtcOK) {
+        rtc.adjust(newTime);
+        Serial.println(F("[RTC] Time updated successfully!"));
+      } else {
+        softClockBase = newTime;
+        softClockBootMs = millis();
+        Serial.println(F("[SOFT CLOCK] Time updated (RTC module not detected)."));
+      }
+    } else {
+      Serial.println(F("[ERR] Use format: TIME YYYY-MM-DD HH:MM:SS"));
+    }
+  } else if (line.equalsIgnoreCase("STATUS")) {
+    Serial.printf("RTC:%d BME:%d BH1750:%d SD:%d | T:%.1f H:%.1f P:%.1f L:%.0f\n",
+                  rtcOK, bmeOK, bhOK, sdOK,
+                  envData.tempC, envData.humidity, envData.pressureHpa, envData.lux);
+  } else if (line.startsWith("NAV ")) {
+    String cmd = line.substring(4);
+    cmd.trim();
+    cmd.toUpperCase();
+    if (cmd == "UP")         serialNavDir = JOY_UP;
+    else if (cmd == "DOWN")  serialNavDir = JOY_DOWN;
+    else if (cmd == "LEFT")  serialNavDir = JOY_LEFT;
+    else if (cmd == "RIGHT") serialNavDir = JOY_RIGHT;
+    else if (cmd == "CLICK") serialNavClick = true;
+    else if (cmd == "HOLD")  serialNavLong = true;
+  }
+}
+
+void emitDashboardTelemetry(unsigned long nowMs) {
+  if (nowMs - lastTelemMs < 75UL) return;
+  if (Serial.availableForWrite() < 64) return;
+  lastTelemMs = nowMs;
+
+  DateTime dt = getNow();
+  int sProg = 0;
+  if (studyScanning) {
+    sProg = (int)min(100UL, ((nowMs - studyScanStartMs) * 100UL) / STUDY_SCAN_DURATION_MS);
+  }
+  const char* pBanner = (appState == STATE_POMODORO_RUN && (long)(pomoBannerUntilMs - nowMs) > 0)
+                        ? pomoBannerText : "";
+
+  char buf[540];
+  int n = snprintf(buf, sizeof(buf),
+    "{\"st\":%d,\"q\":%u,\"sy\":%d,\"mf\":%d,"
+    "\"t\":%.1f,\"h\":%.1f,\"p\":%.1f,\"l\":%.0f,"
+    "\"bo\":%d,\"bv\":%d,\"ho\":%d,\"hv\":%d,\"ro\":%d,\"so\":%d,"
+    "\"dt\":\"%04d-%02d-%02d %02d:%02d:%02d\",\"dw\":%d,"
+    "\"jx\":%d,\"jy\":%d,\"jcx\":%d,\"jcy\":%d,\"jd\":%d,\"js\":%d,"
+    "\"sSc\":%d,\"sPr\":%d,\"sSl\":%d,\"sBt\":%d,\"sSr\":%d,\"sIs\":%d,\"sDn\":%d,"
+    "\"pf\":%d,\"pr\":%d,\"pc\":%d,\"psf\":%d,\"pe\":%d,"
+    "\"pif\":%d,\"pcc\":%d,\"pp\":%d,\"ppc\":%d,\"prs\":%lu,\"pts\":%lu,\"pbn\":\"%s\","
+    "\"hf\":%lu,\"hr\":%lu,\"hc\":%lu,\"htc\":%lu,\"hb\":%d,\"hcf\":%d,"
+    "\"sct\":%d,\"scs\":%d",
+    (int)appState, (unsigned)currentQuoteIdx, (int)roundf(scrollY), (int)menuFocus,
+    envData.tempC, envData.humidity, envData.pressureHpa, envData.lux,
+    bmeOK ? 1 : 0, envData.bmeValid ? 1 : 0, bhOK ? 1 : 0, envData.bhValid ? 1 : 0,
+    rtcOK ? 1 : 0, sdOK ? 1 : 0,
+    dt.year(), dt.month(), dt.day(), dt.hour(), dt.minute(), dt.second(), (int)(dt.dayOfTheWeek() % 7),
+    joyLastRawX, joyLastRawY, joyCenterX, joyCenterY, (int)lastJoyDir, joySwHeld ? 1 : 0,
+    studyScanning ? 1 : 0, sProg, (int)studyScrollIdx, (int)studyFocusBtn,
+    (int)studyReport.score, (int)studyReport.issueCount, studyReport.scanned ? 1 : 0,
+    (int)pomoFocusMin, (int)pomoRelaxMin, (int)pomoCycles, (int)pomoSetupFocus, pomoEditMode ? 1 : 0,
+    pomoIsFocusPhase ? 1 : 0, (int)pomoCurrentCycle, pomoPaused ? 1 : 0, (int)pomoPauseChoice,
+    (unsigned long)pomoRemainingSec, (unsigned long)pomoPhaseTotalSec, pBanner,
+    (unsigned long)historyData.totalFocusMin, (unsigned long)historyData.totalRelaxMin,
+    (unsigned long)historyData.totalCycles, (unsigned long)historyData.todayCycles,
+    (int)historyFocusBtn, historyConfirmReset ? 1 : 0,
+    (int)schedTab, (int)schedScroll);
+
+  if (n > 0 && n < (int)sizeof(buf) - 140 && appState == STATE_STUDY_PLACE && !studyScanning && studyReport.scanned) {
+    n += snprintf(buf + n, sizeof(buf) - n,
+      ",\"sSt\":[%d,%d,%d,%d],\"sAv\":[\"%s\",\"%s\",\"%s\",\"%s\"]",
+      (int)studyReport.items[0].status, (int)studyReport.items[1].status,
+      (int)studyReport.items[2].status, (int)studyReport.items[3].status,
+      studyReport.items[0].advice, studyReport.items[1].advice,
+      studyReport.items[2].advice, studyReport.items[3].advice);
+  }
+  if (n > 0 && n < (int)sizeof(buf) - 2) {
+    buf[n++] = '}';
+    buf[n] = '\0';
+    Serial.print("@TELEM:");
+    Serial.println(buf);
+  }
+}
+
+// ============================================================================
+//  SENSORS & HARDWARE INIT
+// ============================================================================
+void initSensors() {
+  Wire.begin(PIN_I2C_SDA, PIN_I2C_SCL);
+
+  // 1. DS3231 RTC (ZS-042 at 0x68)
+  if (rtc.begin()) {
+    rtcOK = true;
+    if (rtc.lostPower()) {
+      Serial.println(F("[RTC] Lost power; setting compile time."));
+      rtc.adjust(DateTime(F(__DATE__), F(__TIME__)));
+    }
+  } else {
+    rtcOK = false;
+    softClockBootMs = millis();
+    Serial.println(F("[WARN] DS3231 RTC not found — using soft fallback clock."));
+  }
+
+  // 2. BME280 (try 0x76 first, then 0x77)
+  if (bme.begin(0x76, &Wire) || bme.begin(0x77, &Wire)) {
+    bmeOK = true;
+    // Forced mode prevents self-heating of the sensor chip
+    bme.setSampling(
+      Adafruit_BME280::MODE_FORCED,
+      Adafruit_BME280::SAMPLING_X1,
+      Adafruit_BME280::SAMPLING_X1,
+      Adafruit_BME280::SAMPLING_X1,
+      Adafruit_BME280::FILTER_OFF
+    );
+  } else {
+    bmeOK = false;
+    Serial.println(F("[WARN] BME280 not found at 0x76 or 0x77."));
+  }
+
+  // 3. BH1750 (try 0x23 first, then 0x5C)
+  if (lightMeter.begin(BH1750::CONTINUOUS_HIGH_RES_MODE, 0x23, &Wire) ||
+      lightMeter.begin(BH1750::CONTINUOUS_HIGH_RES_MODE, 0x5C, &Wire)) {
+    bhOK = true;
+  } else {
+    bhOK = false;
+    Serial.println(F("[WARN] BH1750 not found at 0x23 or 0x5C."));
+  }
+}
+
+void updateSensors(bool forceNow) {
+  unsigned long now = millis();
+  if (!forceNow && (now - envData.lastReadMs < 1500)) return;
+  envData.lastReadMs = now;
+
+  // Retry missing sensors gently every ~10 seconds if disconnected
+  static unsigned long lastRetryMs = 0;
+  if ((!bmeOK || !bhOK) && (now - lastRetryMs > 10000)) {
+    lastRetryMs = now;
+    if (!bmeOK && (bme.begin(0x76, &Wire) || bme.begin(0x77, &Wire))) {
+      bmeOK = true;
+      bme.setSampling(Adafruit_BME280::MODE_FORCED, Adafruit_BME280::SAMPLING_X1,
+                      Adafruit_BME280::SAMPLING_X1, Adafruit_BME280::SAMPLING_X1,
+                      Adafruit_BME280::FILTER_OFF);
+    }
+    if (!bhOK && (lightMeter.begin(BH1750::CONTINUOUS_HIGH_RES_MODE, 0x23, &Wire) ||
+                  lightMeter.begin(BH1750::CONTINUOUS_HIGH_RES_MODE, 0x5C, &Wire))) {
+      bhOK = true;
+    }
+  }
+
+  if (bmeOK) {
+    bme.takeForcedMeasurement();
+    float t = bme.readTemperature();
+    float h = bme.readHumidity();
+    float p = bme.readPressure() / 100.0f;
+    if (!isnan(t) && !isnan(h) && !isnan(p) && p > 300.0f && p < 1200.0f) {
+      if (LOCAL_ALTITUDE_M > 1.0f) {
+        p = bme.seaLevelForAltitude(LOCAL_ALTITUDE_M, p);
+      }
+      envData.tempC = t;
+      envData.humidity = constrain(h, 0.0f, 100.0f);
+      envData.pressureHpa = p;
+      envData.bmeValid = true;
+      if (baselinePressure < 0.0f) baselinePressure = p;
+    } else {
+      envData.bmeValid = false;
+    }
+  }
+
+  if (bhOK && lightMeter.measurementReady()) {
+    float lx = lightMeter.readLightLevel();
+    if (lx >= 0.0f) {
+      envData.lux = lx;
+      envData.bhValid = true;
+    }
+  }
+}
+
+// ============================================================================
+//  STORAGE: NVS (PREFERENCES) + MICROSD CSV LOGGING
+// ============================================================================
+void loadHistory() {
+  prefs.begin("ollohyor_pomo", true);
+  historyData.totalFocusMin = prefs.getUInt("focusMin", 0);
+  historyData.totalRelaxMin = prefs.getUInt("relaxMin", 0);
+  historyData.totalCycles   = prefs.getUInt("cycles", 0);
+  historyData.todayFocusMin = prefs.getUInt("tdFocus", 0);
+  historyData.todayCycles   = prefs.getUInt("tdCycles", 0);
+  historyData.lastDayKey    = prefs.getUInt("dayKey", 0);
+  prefs.end();
+
+  uint32_t today = makeDayKey(getNow());
+  if (historyData.lastDayKey != today) {
+    historyData.todayFocusMin = 0;
+    historyData.todayCycles = 0;
+    historyData.lastDayKey = today;
+  }
+}
+
+void saveHistory() {
+  uint32_t today = makeDayKey(getNow());
+  if (historyData.lastDayKey != today) {
+    historyData.todayFocusMin = 0;
+    historyData.todayCycles = 0;
+    historyData.lastDayKey = today;
+  }
+  prefs.begin("ollohyor_pomo", false);
+  prefs.putUInt("focusMin", historyData.totalFocusMin);
+  prefs.putUInt("relaxMin", historyData.totalRelaxMin);
+  prefs.putUInt("cycles",   historyData.totalCycles);
+  prefs.putUInt("tdFocus",  historyData.todayFocusMin);
+  prefs.putUInt("tdCycles", historyData.todayCycles);
+  prefs.putUInt("dayKey",   historyData.lastDayKey);
+  prefs.end();
+}
+
+void appendPomoCsvToSD(uint16_t focusMin, uint16_t relaxMin, uint8_t cyclesDone) {
+  if (!sdOK) return;
+  digitalWrite(PIN_TFT_CS, HIGH);
+  bool needHeader = !SD.exists("/pomo_history.csv");
+  File f = SD.open("/pomo_history.csv", FILE_APPEND);
+  if (!f) return;
+  if (needHeader) {
+    f.println("timestamp,focus_min,relax_min,cycles");
+  }
+  DateTime now = getNow();
+  char line[64];
+  snprintf(line, sizeof(line), "%04d-%02d-%02d %02d:%02d:%02d,%u,%u,%u",
+           now.year(), now.month(), now.day(), now.hour(), now.minute(), now.second(),
+           focusMin, relaxMin, cyclesDone);
+  f.println(line);
+  f.close();
+}
+
+void appendEnvCsvToSD(const char* sourceTag) {
+  if (!sdOK || !envData.bmeValid) return;
+  digitalWrite(PIN_TFT_CS, HIGH);
+  bool needHeader = !SD.exists("/env_log.csv");
+  File f = SD.open("/env_log.csv", FILE_APPEND);
+  if (!f) return;
+  if (needHeader) {
+    f.println("timestamp,event,temp_c,humidity_pct,pressure_hpa,light_lux");
+  }
+  DateTime now = getNow();
+  char line[88];
+  snprintf(line, sizeof(line), "%04d-%02d-%02d %02d:%02d:%02d,%s,%.1f,%.1f,%.1f,%.0f",
+           now.year(), now.month(), now.day(), now.hour(), now.minute(), now.second(),
+           sourceTag, envData.tempC, envData.humidity, envData.pressureHpa, envData.lux);
+  f.println(line);
+  f.close();
+}
+
+// ============================================================================
+//  JOYSTICK CALIBRATION & INPUT HANDLING
+// ============================================================================
+void calibrateJoystick() {
+  long sx = 0, sy = 0;
+  for (int i = 0; i < 16; i++) {
+    sx += analogRead(PIN_JOY_X);
+    sy += analogRead(PIN_JOY_Y);
+    delay(5);
+  }
+  int avgX = (int)(sx / 16);
+  int avgY = (int)(sy / 16);
+  // Only adopt auto-center if stick was resting near mid-range
+  joyCenterX = (avgX > 1200 && avgX < 2900) ? avgX : 2048;
+  joyCenterY = (avgY > 1200 && avgY < 2900) ? avgY : 2048;
+}
+
+void pollJoystick(JoyDir& dirPulse, bool& shortClick, bool& longPress) {
+  dirPulse = JOY_NONE;
+  shortClick = false;
+  longPress = false;
+
+  int rawX = analogRead(PIN_JOY_X);
+  int rawY = analogRead(PIN_JOY_Y);
+  joyLastRawX = rawX;
+  joyLastRawY = rawY;
+  int dx = rawX - joyCenterX;
+  int dy = rawY - joyCenterY;
+  if (JOY_INVERT_X) dx = -dx;
+  if (JOY_INVERT_Y) dy = -dy;
+
+  JoyDir curDir = JOY_NONE;
+  if (abs(dx) > abs(dy)) {
+    if (dx < -JOY_DEADZONE)      curDir = JOY_LEFT;
+    else if (dx > JOY_DEADZONE)  curDir = JOY_RIGHT;
+  } else {
+    if (dy < -JOY_DEADZONE)      curDir = JOY_UP;
+    else if (dy > JOY_DEADZONE)  curDir = JOY_DOWN;
+  }
+
+  static unsigned long repeatDelayMs = 340;
+  unsigned long now = millis();
+  if (curDir != JOY_NONE) {
+    if (curDir != lastJoyDir) {
+      dirPulse = curDir;
+      lastJoyRepeatMs = now;
+      repeatDelayMs = 340; // Initial hold delay before smooth repeat
+    } else if (now - lastJoyRepeatMs >= repeatDelayMs) {
+      dirPulse = curDir;
+      lastJoyRepeatMs = now;
+      repeatDelayMs = 175; // Continuous repeat interval while held
+    }
+  }
+  lastJoyDir = curDir;
+
+  // Debounced Short-Press (on release) + Long-Press (immediate at 700ms hold)
+  bool pressed = (digitalRead(PIN_JOY_SW) == LOW);
+  joySwHeld = pressed;
+  if (pressed && !btnWasPressed) {
+    if (now - btnPressStartMs > 40) {
+      btnWasPressed = true;
+      btnLongHandled = false;
+      btnPressStartMs = now;
+    }
+  } else if (pressed && btnWasPressed) {
+    if (!btnLongHandled && (now - btnPressStartMs >= LONG_PRESS_MS)) {
+      btnLongHandled = true;
+      longPress = true;
+      beepTone(660, 60);
+    }
+  } else if (!pressed && btnWasPressed) {
+    btnWasPressed = false;
+    if (!btnLongHandled && (now - btnPressStartMs >= 35)) {
+      shortClick = true;
+      beepTone(1200, 25);
+    }
+  }
+
+  // Merge optional remote Serial NAV commands
+  if (serialNavDir != JOY_NONE) {
+    dirPulse = serialNavDir;
+    serialNavDir = JOY_NONE;
+  }
+  if (serialNavClick) {
+    shortClick = true;
+    serialNavClick = false;
+    beepTone(1200, 25);
+  }
+  if (serialNavLong) {
+    longPress = true;
+    serialNavLong = false;
+    beepTone(660, 60);
+  }
+}
+
+// ============================================================================
+//  COSMIC ANIMATION INITIALIZERS
+// ============================================================================
+void initStarfield() {
+  // Keep middle safe text box [24..136] x [20..111] clear so text is 100% readable
+  for (int i = 0; i < NUM_LANDING_STARS; i++) {
+    int16_t x = 0, y = 0;
+    uint8_t zone = i % 4;
+    if (zone == 0) {
+      // Top band (strictly outside frame y=19)
+      x = random(3, SCREEN_W - 3);
+      y = random(3, 16);
+    } else if (zone == 1) {
+      // Bottom band (strictly outside frame y=110)
+      x = random(3, SCREEN_W - 3);
+      y = random(114, SCREEN_H - 3);
+    } else if (zone == 2) {
+      // Left margin band (strictly outside frame x=23)
+      x = random(3, 20);
+      y = random(16, 114);
+    } else {
+      // Right margin band (strictly outside frame x=136)
+      x = random(140, SCREEN_W - 3);
+      y = random(16, 114);
+    }
+    landingStars[i].x = x;
+    landingStars[i].y = y;
+    landingStars[i].sizeType = random(0, 4);
+    landingStars[i].colorIdx = random(0, 6);
+    landingStars[i].phase    = random(0, 255);
+    landingStars[i].speed    = random(2, 6);
+  }
+
+  for (int i = 0; i < NUM_MENU_STARS; i++) {
+    menuStars[i].x = random(4, SCREEN_W - 4);
+    menuStars[i].y = random(6, 122);
+    menuStars[i].sizeType = random(0, 3);
+    menuStars[i].colorIdx = random(0, 6);
+    menuStars[i].phase = random(0, 255);
+    menuStars[i].speed = random(2, 5);
+  }
+}
+
+void initGalaxyHero() {
+  static const uint8_t BAYER4[4][4] = {
+    { 0,  8,  2, 10},
+    {12,  4, 14,  6},
+    { 3, 11,  1,  9},
+    {15,  7, 13,  5}
+  };
+
+  // Left-facing tilted pixel-art spiral galaxy in cosmic purple/gold/cyan theme
+  const float cx = 92.0f;
+  const float cy = 62.0f;
+  const float rot = -0.28f; // Tilted '/' so major arms sweep wide toward the LEFT
+  const float cosR = cosf(rot);
+  const float sinR = sinf(rot);
+
+  for (int y = 0; y < SCREEN_H; y++) {
+    for (int x = 0; x < SCREEN_W; x++) {
+      float dx = (float)x - cx;
+      float dy = (float)y - cy;
+
+      float ux =  dx * cosR + dy * sinR;
+      float uy = -dx * sinR + dy * cosR;
+
+      // 3D perspective tilt facing LEFT (left half wider/closer, right half compact)
+      float leftPersp = 1.0f + constrain(-ux / 150.0f, -0.18f, 0.24f);
+      uy = (uy / 0.56f) / leftPersp;
+      float xScale = (ux < 0.0f) ? 0.86f : 1.18f;
+      float r = sqrtf((ux * xScale) * (ux * xScale) + uy * uy);
+      float ang = atan2f(uy, ux);
+
+      // Logarithmic + Archimedean spiral winding facing left
+      float twist = 0.105f * r + 2.40f * logf(r + 5.0f);
+      float arm2 = 0.5f + 0.5f * cosf(2.0f * ang - twist);
+      float arm4 = 0.5f + 0.5f * cosf(4.0f * ang - 2.0f * twist + 0.85f);
+      float spiral = 0.68f * powf(arm2, 1.35f) + 0.32f * arm4;
+
+      // Brightness profile: blazing core -> bright inner arms -> sweeping outer arms
+      float coreGlow  = expf(-(r * r) / 135.0f);
+      float innerDisk = expf(-r / 26.0f);
+      float outerDisk = expf(-r / 64.0f);
+      float lum = coreGlow * 0.96f
+                + innerDisk * (0.30f + 0.70f * spiral) * 0.64f
+                + outerDisk * spiral * 0.46f;
+
+      // Soft edge fade near borders so galaxy dissolves into space void cleanly
+      float edgeX = min((float)x, (float)(SCREEN_W - 1 - x)) / 10.0f;
+      float edgeY = min((float)y, (float)(SCREEN_H - 1 - y)) / 10.0f;
+      float edgeFade = constrain(min(edgeX, edgeY), 0.0f, 1.0f);
+      lum *= (0.35f + 0.65f * edgeFade);
+
+      // 4x4 Bayer ordered dithering for authentic retro pixel-art look
+      float bayer = ((float)BAYER4[y & 3][x & 3] / 16.0f) - 0.46875f;
+      float dLum = lum + bayer * 0.15f;
+      float zone = (r / 66.0f) + bayer * 0.13f;
+
+      uint16_t pxCol = COL_BG;
+      if (dLum >= 0.90f) {
+        pxCol = COL_WHITE;
+      } else if (dLum >= 0.76f) {
+        pxCol = (zone < 0.30f) ? 0xFFF3 : COL_LUX;         // White-gold nucleus
+      } else if (dLum >= 0.61f) {
+        pxCol = (zone < 0.38f) ? 0xFDAC : COL_PURPLE_LT;   // Warm gold -> lavender
+      } else if (dLum >= 0.46f) {
+        pxCol = (zone > 0.65f) ? 0x5DDF :                  // Outer cyan-blue arm highlight
+                (zone < 0.42f ? COL_PRESS : COL_PURPLE_LT);
+      } else if (dLum >= 0.32f) {
+        pxCol = (zone > 0.58f) ? 0x347A : COL_PURPLE;      // Cosmic purple & blue arms
+      } else if (dLum >= 0.20f) {
+        pxCol = (zone > 0.55f) ? 0x1B33 : COL_PURPLE_DK;   // Deep indigo-blue & royal purple
+      } else if (dLum >= 0.10f) {
+        pxCol = 0x1046;                                    // Faint nebula dust
+      } else {
+        // Subtle deterministic background star speckles in deep space
+        uint32_t h = (uint32_t)(x * 73856093u) ^ (uint32_t)(y * 19349663u);
+        if ((h & 0xFF) == 0) pxCol = COL_OFFWHITE;
+        else if ((h & 0x1FF) == 7) pxCol = COL_PURPLE_LT;
+        else if ((h & 0x1FF) == 19) pxCol = COL_LUX;
+      }
+
+      galaxyBg[y * SCREEN_W + x] = pxCol;
+    }
+  }
+
+  // Orbiting stardust particles aligned along the left-facing spiral disk
+  for (int i = 0; i < NUM_BH_PARTICLES; i++) {
+    bhParticles[i].angle = (float)random(0, 628) / 100.0f;
+    bhParticles[i].radius = (float)random(16, 62);
+    bhParticles[i].speed = 0.012f + (65.0f - bhParticles[i].radius) * 0.00055f;
+    bhParticles[i].colorIdx = i % 4;
+  }
+}
+
+void drawStarOnCanvas(int16_t x, int16_t y, uint8_t sizeType, uint16_t col) {
+  if (y < -4 || y >= SCREEN_H + 4 || x < -4 || x >= SCREEN_W + 4) return;
+  switch (sizeType) {
+    case 0:
+      canvas.drawPixel(x, y, col);
+      break;
+    case 1:
+      canvas.fillRect(x, y, 2, 2, col);
+      break;
+    case 2:
+      canvas.drawFastHLine(x - 1, y, 3, col);
+      canvas.drawFastVLine(x, y - 1, 3, col);
+      break;
+    case 3:
+    default:
+      canvas.drawFastHLine(x - 2, y, 5, col);
+      canvas.drawFastVLine(x, y - 2, 5, col);
+      canvas.drawPixel(x, y, COL_WHITE);
+      break;
+  }
+}
+
+// ============================================================================
+//  STUDY PLACE SCIENTIFIC DIAGNOSTIC LOGIC (ASHRAE 55, EPA, EN 12464-1)
+// ============================================================================
+void startStudyScan() {
+  studyScanning = true;
+  studyScanStartMs = millis();
+  scanSumTemp = 0;
+  scanSumHum = 0;
+  scanSumPres = 0;
+  scanSumLux = 0;
+  scanSamples = 0;
+  lastScanSampleMs = 0;
+  studyScrollIdx = 0;
+  studyFocusBtn = 0;
+}
+
+void evaluateStudyPlace(float t, float h, float p, float l) {
+  int16_t score = 100;
+  uint8_t issues = 0;
+
+  // 1. Temperature (ASHRAE Standard 55 & Cognitive Performance Studies)
+  //    Peak cognition: 20-24 C, Comfort zone: 19-26 C
+  studyReport.items[0].label = "TEMP";
+  studyReport.items[0].accentColor = COL_TEMP;
+  if (!envData.bmeValid) {
+    snprintf(studyReport.items[0].valueStr, 16, "--.- C");
+    snprintf(studyReport.items[0].advice, 42, "BME280 missing! Check");
+    studyReport.items[0].status = STATUS_WARN;
+  } else {
+    snprintf(studyReport.items[0].valueStr, 16, "%.1f C", t);
+    if (t > 26.0f) {
+      snprintf(studyReport.items[0].advice, 42,
+               (t >= 30.0f) ? "WAY HOT! Open window!" : "Too hot! Open window!");
+      studyReport.items[0].status = (t >= 28.0f) ? STATUS_BAD : STATUS_WARN;
+      score -= (t >= 28.0f) ? 30 : 18;
+      issues++;
+    } else if (t < 19.0f) {
+      snprintf(studyReport.items[0].advice, 42, "Too cold! Close window");
+      studyReport.items[0].status = (t < 16.0f) ? STATUS_BAD : STATUS_WARN;
+      score -= (t < 16.0f) ? 25 : 15;
+      issues++;
+    } else {
+      snprintf(studyReport.items[0].advice, 42, "OK (19-26C ASHRAE 55)");
+      studyReport.items[0].status = STATUS_OK;
+    }
+  }
+
+  // 2. Relative Humidity (ASHRAE 55 / US EPA: 30% - 60%)
+  //    Per user spec: cannot be changed independently -> "Change the room"
+  studyReport.items[1].label = "HUMIDITY";
+  studyReport.items[1].accentColor = COL_HUMID;
+  if (!envData.bmeValid) {
+    snprintf(studyReport.items[1].valueStr, 16, "-- %%");
+    snprintf(studyReport.items[1].advice, 42, "BME280 missing! Check");
+    studyReport.items[1].status = STATUS_WARN;
+  } else {
+    snprintf(studyReport.items[1].valueStr, 16, "%.0f %%", h);
+    if (h < 30.0f) {
+      snprintf(studyReport.items[1].advice, 42, "DRY! Change the room");
+      studyReport.items[1].status = STATUS_BAD;
+      score -= 22;
+      issues++;
+    } else if (h > 60.0f) {
+      snprintf(studyReport.items[1].advice, 42, "HUMID! Change the room");
+      studyReport.items[1].status = STATUS_BAD;
+      score -= 22;
+      issues++;
+    } else {
+      snprintf(studyReport.items[1].advice, 42, "OK (30-60%% EPA/ASHRAE)");
+      studyReport.items[1].status = STATUS_OK;
+    }
+  }
+
+  // 3. Atmospheric Pressure (Normal ~985-1035 hPa sea-level, or 940-1045 hPa raw)
+  //    Per user spec: cannot be changed independently -> "Change the room"
+  studyReport.items[2].label = "PRESSURE";
+  studyReport.items[2].accentColor = COL_PRESS;
+  if (!envData.bmeValid) {
+    snprintf(studyReport.items[2].valueStr, 16, "---- hPa");
+    snprintf(studyReport.items[2].advice, 42, "BME280 missing! Check");
+    studyReport.items[2].status = STATUS_WARN;
+  } else {
+    snprintf(studyReport.items[2].valueStr, 16, "%.0f hPa", p);
+    float minP = (LOCAL_ALTITUDE_M > 1.0f) ? 985.0f : 940.0f;
+    float maxP = (LOCAL_ALTITUDE_M > 1.0f) ? 1035.0f : 1045.0f;
+    bool rapidDrop = (baselinePressure > 0.0f) && ((baselinePressure - p) >= 4.0f);
+    if (p < minP || p > maxP || rapidDrop) {
+      snprintf(studyReport.items[2].advice, 42, "PRESS! Change the room");
+      studyReport.items[2].status = STATUS_BAD;
+      score -= 18;
+      issues++;
+    } else {
+      snprintf(studyReport.items[2].advice, 42, "OK (Normal pressure)");
+      studyReport.items[2].status = STATUS_OK;
+    }
+  }
+
+  // 4. Illuminance / Lux (EN 12464-1: 300 lx min, 500 lx ideal reading/writing, >1600 glare)
+  studyReport.items[3].label = "LIGHT";
+  studyReport.items[3].accentColor = COL_LUX;
+  if (!envData.bhValid) {
+    snprintf(studyReport.items[3].valueStr, 16, "-- lx");
+    snprintf(studyReport.items[3].advice, 42, "BH1750 missing! Check");
+    studyReport.items[3].status = STATUS_WARN;
+  } else {
+    snprintf(studyReport.items[3].valueStr, 16, "%.0f lx", l);
+    if (l < 300.0f) {
+      snprintf(studyReport.items[3].advice, 42, "DARK! Turn on a lamp!");
+      studyReport.items[3].status = STATUS_BAD;
+      score -= 25;
+      issues++;
+    } else if (l < 500.0f) {
+      snprintf(studyReport.items[3].advice, 42, "DIM! Add desk light");
+      studyReport.items[3].status = STATUS_WARN;
+      score -= 10;
+      issues++;
+    } else if (l > 1600.0f) {
+      snprintf(studyReport.items[3].advice, 42, "GLARE! Shade the light");
+      studyReport.items[3].status = STATUS_WARN;
+      score -= 12;
+      issues++;
+    } else {
+      snprintf(studyReport.items[3].advice, 42, "OK (500+lx EN12464-1)");
+      studyReport.items[3].status = STATUS_OK;
+    }
+  }
+
+  if (score < 0) score = 0;
+  studyReport.score = (uint8_t)score;
+  studyReport.issueCount = issues;
+  studyReport.scanned = true;
+  if (issues == 0) {
+    snprintf(studyReport.overallLabel, 22, "GREAT STUDY SPOT!");
+  } else if (score >= 70) {
+    snprintf(studyReport.overallLabel, 22, "MINOR FIXES NEEDED");
+  } else {
+    snprintf(studyReport.overallLabel, 22, "POOR SPOT - ACT NOW");
+  }
+  appendEnvCsvToSD("STUDY_SCAN");
+}
+
+// ============================================================================
+//  POMODORO HELPERS
+// ============================================================================
+void startPomodoroSession() {
+  pomoIsFocusPhase = true;
+  pomoCurrentCycle = 1;
+  pomoPaused = false;
+  pomoPauseChoice = 0;
+  pomoPhaseTotalSec = (uint32_t)pomoFocusMin * 60UL;
+  pomoRemainingSec  = pomoPhaseTotalSec;
+  pomoLastTickMs    = millis();
+  pomoBannerUntilMs = millis() + 1400;
+  snprintf(pomoBannerText, sizeof(pomoBannerText), "CYCLE 1: FOCUS!");
+  appState = STATE_POMODORO_RUN;
+}
+
+void getDaySchedule(int8_t tabIdx, const ClassSlot*& outList, uint8_t& outCount) {
+  switch (tabIdx) {
+    case 0: outList = MON_CLASSES; outCount = sizeof(MON_CLASSES) / sizeof(ClassSlot); break;
+    case 1: outList = TUE_CLASSES; outCount = sizeof(TUE_CLASSES) / sizeof(ClassSlot); break;
+    case 2: outList = WED_CLASSES; outCount = sizeof(WED_CLASSES) / sizeof(ClassSlot); break;
+    case 3: outList = THU_CLASSES; outCount = sizeof(THU_CLASSES) / sizeof(ClassSlot); break;
+    default: outList = nullptr; outCount = 0; break; // FRI (4), SAT (5), SUN (6) = Day Off
+  }
+}
+
+// ============================================================================
+//  RENDERER 1: LANDING PAGE (Centered text + Quotes + RTC + Perimeter Stars)
+// ============================================================================
+void renderLanding(unsigned long nowMs) {
+  canvas.fillScreen(COL_BG);
+
+  // Pick a new random quote every 7 seconds (never repeating same quote back-to-back)
+  if (nowMs - lastQuoteSwitchMs >= 7000UL) {
+    lastQuoteSwitchMs = nowMs;
+    currentQuoteIdx = (currentQuoteIdx + 1 + (uint8_t)(esp_random() % (NUM_QUOTES - 1))) % NUM_QUOTES;
+  }
+
+  // Draw animated multi-size, multi-color stars strictly surrounding the middle text
+  for (int i = 0; i < NUM_LANDING_STARS; i++) {
+    uint8_t wave = (uint8_t)((nowMs / 16UL * landingStars[i].speed + landingStars[i].phase) & 0xFF);
+    uint8_t bri = (wave < 128) ? (80 + (wave * 175) / 128) : (80 + ((255 - wave) * 175) / 128);
+    uint16_t baseCol = starPaletteColor(landingStars[i].colorIdx);
+    uint16_t col = scaleRGB565(baseCol, bri);
+    drawStarOnCanvas(landingStars[i].x, landingStars[i].y, landingStars[i].sizeType, col);
+  }
+
+  // Subtle cosmic border glow frame around center text zone
+  canvas.drawRoundRect(23, 19, 114, 92, 8, COL_PURPLE_DK);
+
+  // Greeting centered in middle
+  drawCenteredText("Hello,", 80, 23, 1, COL_PURPLE_LT);
+  drawCenteredText("Ollohyor!", 80, 32, 2, COL_WHITE);
+
+  // Purple accent divider
+  canvas.drawFastHLine(36, 50, 88, COL_PURPLE);
+
+  // Motivating quote (centered, wraps neatly inside the middle zone)
+  drawCenteredWrappedText(QUOTES[currentQuoteIdx], 80, 54, 17, 1, COL_LUX, 9);
+
+  // Time, Date, Day of the week from DS3231 RTC
+  DateTime now = getNow();
+  uint8_t dow = now.dayOfTheWeek() % 7;
+  uint8_t monIdx = (uint8_t)(constrain((int)now.month(), 1, 12) - 1);
+  char hmBuf[8], secBuf[6], dateBuf[24];
+  snprintf(hmBuf, sizeof(hmBuf), "%02d:%02d", now.hour(), now.minute());
+  snprintf(secBuf, sizeof(secBuf), ":%02d", now.second());
+  snprintf(dateBuf, sizeof(dateBuf), "%s %02d %s %04d",
+           SHORT_DAYS[dow], now.day(),
+           MONTH_NAMES[monIdx], now.year());
+
+  // Centered HH:MM + :SS
+  canvas.setTextSize(2);
+  canvas.setTextColor(COL_HUMID);
+  canvas.setCursor(41, 74);
+  canvas.print(hmBuf);
+  canvas.setTextSize(1);
+  canvas.setTextColor(COL_PURPLE_LT);
+  canvas.setCursor(102, 81);
+  canvas.print(secBuf);
+
+  // Centered Day & Date
+  drawCenteredText(dateBuf, 80, 93, 1, COL_OFFWHITE);
+
+  // Pulsing press prompt
+  uint8_t pulse = (uint8_t)((nowMs / 10UL) & 0xFF);
+  uint8_t pBri = (pulse < 128) ? (110 + pulse) : (110 + (255 - pulse));
+  drawCenteredText("PRESS JOYSTICK", 80, 102, 1, scaleRGB565(COL_PURPLE_LT, pBri));
+}
+
+// ============================================================================
+//  RENDERER 2: MAIN MENU (Black Hole -> 4-Card Env Monitor -> Menu Options)
+// ============================================================================
+void renderMainMenu(unsigned long nowMs) {
+  canvas.fillScreen(COL_BG);
+
+  // Smooth scrolling interpolation
+  scrollY += (targetScrollY - scrollY) * 0.28f;
+  if (fabsf(targetScrollY - scrollY) < 0.6f) scrollY = targetScrollY;
+  int16_t sy = (int16_t)roundf(scrollY);
+
+  // ---------------------------------------------------------
+  // SECTION A (y = 0..127): LEFT-FACING PIXEL-ART SPIRAL GALAXY
+  // ---------------------------------------------------------
+  if (sy >= 0 && sy < 128) {
+    int16_t visibleRows = SCREEN_H - sy;
+    uint16_t* dst = canvas.getBuffer();
+    memcpy(dst, &galaxyBg[sy * SCREEN_W], (size_t)visibleRows * SCREEN_W * sizeof(uint16_t));
+
+    // Gentle orbiting stardust motes along the left-facing tilted spiral plane
+    const float gx = 92.0f;
+    const float gy = 62.0f - (float)sy;
+    const float cosR = 0.961f;  // cos(-0.28)
+    const float sinR = -0.276f; // sin(-0.28)
+    for (int i = 0; i < NUM_BH_PARTICLES; i++) {
+      bhParticles[i].angle += bhParticles[i].speed;
+      if (bhParticles[i].angle > 2.0f * (float)M_PI) bhParticles[i].angle -= 2.0f * (float)M_PI;
+
+      float lx = cosf(bhParticles[i].angle) * bhParticles[i].radius;
+      if (lx < 0.0f) lx *= 1.16f; else lx *= 0.85f;
+      float ly = sinf(bhParticles[i].angle) * (bhParticles[i].radius * 0.56f);
+
+      int16_t px = (int16_t)(gx + lx * cosR - ly * sinR);
+      int16_t py = (int16_t)(gy + lx * sinR + ly * cosR);
+      if (px >= 1 && px < SCREEN_W - 2 && py >= 1 && py < visibleRows - 2) {
+        uint16_t pCol = (bhParticles[i].colorIdx == 0) ? COL_WHITE :
+                        (bhParticles[i].colorIdx == 1) ? COL_LUX :
+                        (bhParticles[i].colorIdx == 2) ? COL_HUMID : COL_PURPLE_LT;
+        canvas.drawPixel(px, py, pCol);
+      }
+    }
+
+    // Live twinkling 4-point cross stars & pixel sparkles over the galaxy
+    for (int i = 0; i < NUM_MENU_STARS; i++) {
+      int16_t py = menuStars[i].y - sy;
+      if (py >= 0 && py < visibleRows) {
+        uint8_t w = (uint8_t)((nowMs / 16UL * menuStars[i].speed + menuStars[i].phase) & 0xFF);
+        uint8_t b = (w < 128) ? (100 + (w * 155) / 128) : (100 + ((255 - w) * 155) / 128);
+        uint8_t sType = (i % 5 == 0) ? 3 : menuStars[i].sizeType;
+        drawStarOnCanvas(menuStars[i].x, py, sType,
+                         scaleRGB565(starPaletteColor(menuStars[i].colorIdx), b));
+      }
+    }
+
+    // Crisp drop-shadowed hero title & live RTC clock
+    if (14 - sy > 0) {
+      DateTime dt = getNow();
+      char topTime[8];
+      snprintf(topTime, sizeof(topTime), "%02d:%02d", dt.hour(), dt.minute());
+      canvas.setTextSize(1);
+      canvas.setTextColor(COL_BLACK);
+      canvas.setCursor(7, 5 - sy);
+      canvas.print("OLLOHYOR OS");
+      canvas.setCursor(125, 5 - sy);
+      canvas.print(topTime);
+
+      canvas.setTextColor(COL_PURPLE_LT);
+      canvas.setCursor(6, 4 - sy);
+      canvas.print("OLLOHYOR OS");
+      canvas.setTextColor(COL_OFFWHITE);
+      canvas.setCursor(124, 4 - sy);
+      canvas.print(topTime);
+    }
+
+    // Scroll cue at bottom of Galaxy screen (with shadow)
+    int16_t cueY = 114 - sy + ((nowMs / 350) % 2);
+    drawCenteredText("v SCROLL DOWN v", 81, cueY + 1, 1, COL_BLACK);
+    drawCenteredText("v SCROLL DOWN v", 80, cueY, 1, COL_PURPLE_LT);
+  }
+
+  // ---------------------------------------------------------
+  // SECTION B (y = 128..255): ENVIRONMENT MONITOR (4 Cards, 4 Colors)
+  // ---------------------------------------------------------
+  int16_t envTop = 128 - sy;
+  if (envTop < SCREEN_H && envTop + 128 > 0) {
+    // Purple Section Banner
+    uint16_t hdrFill = (menuFocus == 1) ? COL_PURPLE : COL_PURPLE_DK;
+    canvas.fillRoundRect(4, envTop + 3, 152, 14, 4, hdrFill);
+    drawCenteredText("ENVIRONMENT MONITOR", 80, envTop + 6, 1, COL_WHITE);
+
+    char tStr[14], hStr[14], pStr[14], lStr[14];
+    if (envData.bmeValid) {
+      snprintf(tStr, sizeof(tStr), "%.1fC", envData.tempC);
+      snprintf(hStr, sizeof(hStr), "%.0f%%", envData.humidity);
+      snprintf(pStr, sizeof(pStr), "%.0f", envData.pressureHpa);
+    } else {
+      snprintf(tStr, sizeof(tStr), "--.-C");
+      snprintf(hStr, sizeof(hStr), "--%%");
+      snprintf(pStr, sizeof(pStr), "----");
+    }
+    if (envData.bhValid) {
+      snprintf(lStr, sizeof(lStr), "%.0flx", envData.lux);
+    } else {
+      snprintf(lStr, sizeof(lStr), "--lx");
+    }
+
+    // Card 1: Temperature (Coral Orange)
+    canvas.fillRoundRect(4, envTop + 21, 74, 45, 5, COL_PANEL);
+    canvas.drawRoundRect(4, envTop + 21, 74, 45, 5, COL_PURPLE);
+    canvas.setTextSize(1);
+    canvas.setTextColor(COL_OFFWHITE);
+    canvas.setCursor(10, envTop + 26);
+    canvas.print("TEMP");
+    canvas.setTextSize(2);
+    canvas.setTextColor(COL_TEMP);
+    canvas.setCursor(9, envTop + 40);
+    canvas.print(tStr);
+
+    // Card 2: Humidity (Aqua Cyan)
+    canvas.fillRoundRect(82, envTop + 21, 74, 45, 5, COL_PANEL);
+    canvas.drawRoundRect(82, envTop + 21, 74, 45, 5, COL_PURPLE);
+    canvas.setTextSize(1);
+    canvas.setTextColor(COL_OFFWHITE);
+    canvas.setCursor(88, envTop + 26);
+    canvas.print("HUMIDITY");
+    canvas.setTextSize(2);
+    canvas.setTextColor(COL_HUMID);
+    canvas.setCursor(95, envTop + 40);
+    canvas.print(hStr);
+
+    // Card 3: Pressure (Neon Magenta)
+    canvas.fillRoundRect(4, envTop + 70, 74, 45, 5, COL_PANEL);
+    canvas.drawRoundRect(4, envTop + 70, 74, 45, 5, COL_PURPLE);
+    canvas.setTextSize(1);
+    canvas.setTextColor(COL_OFFWHITE);
+    canvas.setCursor(10, envTop + 75);
+    canvas.print("PRESSURE");
+    canvas.setTextSize(2);
+    canvas.setTextColor(COL_PRESS);
+    canvas.setCursor(8, envTop + 88);
+    canvas.print(pStr);
+    canvas.setTextSize(1);
+    canvas.setCursor(58, envTop + 96);
+    canvas.print("hPa");
+
+    // Card 4: Light Lux (Solar Gold)
+    canvas.fillRoundRect(82, envTop + 70, 74, 45, 5, COL_PANEL);
+    canvas.drawRoundRect(82, envTop + 70, 74, 45, 5, COL_PURPLE);
+    canvas.setTextSize(1);
+    canvas.setTextColor(COL_OFFWHITE);
+    canvas.setCursor(88, envTop + 75);
+    canvas.print("LIGHT");
+    canvas.setTextSize(2);
+    canvas.setTextColor(COL_LUX);
+    canvas.setCursor(86, envTop + 88);
+    canvas.print(lStr);
+
+    drawCenteredText("v MENU OPTIONS v", 80, envTop + 118, 1, COL_PURPLE_LT);
+  }
+
+  // ---------------------------------------------------------
+  // SECTION C (y = 256..455): MENU OPTIONS (Top to Bottom)
+  // ---------------------------------------------------------
+  int16_t menuTop = 256 - sy;
+  if (menuTop < SCREEN_H) {
+    canvas.fillRoundRect(4, menuTop + 3, 152, 14, 4, COL_PURPLE);
+    drawCenteredText("MAIN MENU", 80, menuTop + 6, 1, COL_WHITE);
+
+    const char* titles[5] = {
+      "Study Place",
+      "Pomodoro",
+      "History",
+      "My Schedule",
+      "Star Landing"
+    };
+    const char* subs[5] = {
+      "Scan room sensors",
+      "Focus & relax timer",
+      "Focus, relax & cycles",
+      "Uni timetable & rooms",
+      "Back to clock & stars"
+    };
+
+    for (int i = 0; i < 5; i++) {
+      int16_t cy = menuTop + 21 + i * 33;
+      if (cy + 30 < 0 || cy > SCREEN_H) continue;
+
+      bool selected = (menuFocus == (i + 2));
+      uint16_t bgCol  = selected ? COL_PANEL_HI : COL_PANEL;
+      uint16_t brdCol = selected ? COL_WHITE : COL_PURPLE_DK;
+
+      canvas.fillRoundRect(6, cy, 144, 29, 5, bgCol);
+      canvas.drawRoundRect(6, cy, 144, 29, 5, brdCol);
+
+      // Left icon badge
+      uint16_t badgeCol = selected ? COL_PURPLE : COL_PURPLE_DK;
+      canvas.fillRoundRect(10, cy + 5, 19, 19, 4, badgeCol);
+
+      // Draw crisp mini icon inside badge
+      int16_t ix = 19, iy = cy + 14;
+      if (i == 0) {
+        // Study Place: magnifying/radar circle
+        canvas.drawCircle(ix - 1, iy - 1, 4, COL_WHITE);
+        canvas.drawLine(ix + 2, iy + 2, ix + 5, iy + 5, COL_WHITE);
+      } else if (i == 1) {
+        // Pomodoro: timer dial
+        canvas.drawCircle(ix, iy, 5, COL_WHITE);
+        canvas.drawFastVLine(ix, iy - 3, 4, COL_LUX);
+        canvas.drawFastHLine(ix, iy, 3, COL_LUX);
+      } else if (i == 2) {
+        // History: 3 bar chart columns
+        canvas.fillRect(ix - 5, iy + 1, 2, 4, COL_HUMID);
+        canvas.fillRect(ix - 1, iy - 3, 2, 8, COL_LUX);
+        canvas.fillRect(ix + 3, iy - 1, 2, 6, COL_OK);
+      } else if (i == 3) {
+        // My Schedule: mini calendar grid
+        canvas.drawRect(ix - 5, iy - 4, 10, 9, COL_WHITE);
+        canvas.drawFastHLine(ix - 5, iy - 1, 10, COL_PURPLE_LT);
+        canvas.fillRect(ix - 3, iy + 1, 2, 2, COL_OK);
+        canvas.fillRect(ix + 1, iy + 1, 2, 2, COL_LUX);
+      } else {
+        // Star Landing: 4-point star
+        canvas.drawFastHLine(ix - 4, iy, 9, COL_LUX);
+        canvas.drawFastVLine(ix, iy - 4, 9, COL_LUX);
+      }
+
+      // Title + Subtitle
+      canvas.setTextSize(1);
+      canvas.setTextColor(selected ? COL_WHITE : COL_PURPLE_LT);
+      canvas.setCursor(35, cy + 6);
+      canvas.print(titles[i]);
+
+      canvas.setTextColor(selected ? COL_OFFWHITE : COL_GRAY);
+      canvas.setCursor(35, cy + 17);
+      canvas.print(subs[i]);
+
+      if (selected) {
+        canvas.setTextColor(COL_LUX);
+        canvas.setCursor(139, cy + 11);
+        canvas.print(">");
+      }
+    }
+  }
+
+  // Right-side purple scrollbar indicator
+  canvas.fillRect(156, 4, 2, 120, COL_PANEL);
+  int16_t thumbY = 4 + (int16_t)((scrollY / 324.0f) * 96.0f);
+  thumbY = constrain(thumbY, 4, 100);
+  canvas.fillRect(155, thumbY, 4, 24, COL_PURPLE_LT);
+}
+
+// ============================================================================
+//  RENDERER 3: STUDY PLACE (Animated Scanner + Scientific Recommendations)
+// ============================================================================
+void renderStudyPlace(unsigned long nowMs) {
+  canvas.fillScreen(COL_BG);
+
+  // Header
+  canvas.fillRect(0, 0, SCREEN_W, 16, COL_PURPLE_DK);
+  drawCenteredText("STUDY PLACE CHECK", 80, 4, 1, COL_WHITE);
+
+  if (studyScanning) {
+    unsigned long elapsed = nowMs - studyScanStartMs;
+    float prog = min(1.0f, (float)elapsed / (float)STUDY_SCAN_DURATION_MS);
+
+    // Sample sensors cleanly at ~100ms intervals
+    if (nowMs - lastScanSampleMs >= 100) {
+      lastScanSampleMs = nowMs;
+      updateSensors(true);
+      scanSumTemp += envData.tempC;
+      scanSumHum  += envData.humidity;
+      scanSumPres += envData.pressureHpa;
+      scanSumLux  += envData.lux;
+      scanSamples++;
+    }
+
+    // Animated Radar Scan Rings & Rotating Sweep
+    int16_t cx = 80, cy = 56;
+    canvas.drawCircle(cx, cy, 32, COL_PURPLE_DK);
+    canvas.drawCircle(cx, cy, 22, COL_PURPLE);
+    canvas.drawCircle(cx, cy, 11, COL_PURPLE_LT);
+    canvas.drawFastHLine(cx - 34, cy, 68, COL_PANEL_HI);
+    canvas.drawFastVLine(cx, cy - 34, 68, COL_PANEL_HI);
+
+    float angle = (float)elapsed * 0.0085f;
+    for (int t = 0; t < 4; t++) {
+      float a = angle - t * 0.14f;
+      int16_t ex = cx + (int16_t)(cosf(a) * 31.0f);
+      int16_t ey = cy + (int16_t)(sinf(a) * 31.0f);
+      uint16_t col = (t == 0) ? COL_WHITE : (t == 1 ? COL_HUMID : COL_PURPLE);
+      canvas.drawLine(cx, cy, ex, ey, col);
+    }
+
+    // Expanding pulse wave
+    int16_t pulseR = (elapsed / 24) % 32;
+    canvas.drawCircle(cx, cy, pulseR, COL_HUMID);
+
+    // Scanning status text
+    const char* stepMsg = (prog < 0.33f) ? "Reading BME280..." :
+                          (prog < 0.66f) ? "Checking BH1750 Lux..." :
+                                           "Evaluating Standards...";
+    drawCenteredText(stepMsg, 80, 94, 1, COL_PURPLE_LT);
+
+    // Progress bar
+    canvas.drawRoundRect(20, 107, 120, 10, 3, COL_PURPLE);
+    int16_t fillW = (int16_t)(prog * 116.0f);
+    if (fillW > 0) canvas.fillRoundRect(22, 109, fillW, 6, 2, COL_PURPLE_LT);
+
+    if (elapsed >= STUDY_SCAN_DURATION_MS) {
+      studyScanning = false;
+      float n = (scanSamples > 0) ? (float)scanSamples : 1.0f;
+      evaluateStudyPlace(scanSumTemp / n, scanSumHum / n, scanSumPres / n, scanSumLux / n);
+      beepTone((studyReport.issueCount == 0) ? 1400 : 520, 90);
+    }
+    return;
+  }
+
+  // Diagnostic Report View
+  uint16_t scoreCol = (studyReport.issueCount == 0) ? COL_OK :
+                      (studyReport.score >= 70) ? COL_WARN : COL_ALERT;
+
+  // Score Summary Pill
+  canvas.fillRoundRect(4, 19, 152, 15, 4, COL_PANEL);
+  canvas.drawRoundRect(4, 19, 152, 15, 4, scoreCol);
+  canvas.setTextSize(1);
+  canvas.setTextColor(scoreCol);
+  canvas.setCursor(9, 23);
+  char hdrBuf[28];
+  snprintf(hdrBuf, sizeof(hdrBuf), "%u%% %s", studyReport.score, studyReport.overallLabel);
+  canvas.print(hdrBuf);
+
+  // Show 2 large readable indicator cards at a time (scroll with UP/DOWN across 0..2)
+  // Visible indices: studyScrollIdx and studyScrollIdx + 1
+  for (int slot = 0; slot < 2; slot++) {
+    int idx = studyScrollIdx + slot;
+    if (idx >= 4) break;
+    int16_t ry = 37 + slot * 32;
+    StudyEvalItem& it = studyReport.items[idx];
+
+    uint16_t stCol = (it.status == STATUS_OK) ? COL_OK :
+                     (it.status == STATUS_WARN) ? COL_WARN : COL_ALERT;
+
+    canvas.fillRoundRect(4, ry, 146, 29, 4, COL_PANEL);
+    canvas.drawRoundRect(4, ry, 146, 29, 4, stCol);
+    // Colored vertical bar on left
+    canvas.fillRect(6, ry + 3, 3, 23, it.accentColor);
+
+    canvas.setTextSize(1);
+    canvas.setTextColor(it.accentColor);
+    canvas.setCursor(13, ry + 4);
+    canvas.print(it.label);
+
+    // Value on right
+    canvas.setTextColor(COL_WHITE);
+    int16_t vw = (int16_t)strlen(it.valueStr) * 6;
+    canvas.setCursor(145 - vw, ry + 4);
+    canvas.print(it.valueStr);
+
+    // Actionable Advice line (fits up to 22 chars cleanly, scroll or wrap if longer)
+    canvas.setTextColor(stCol);
+    canvas.setCursor(13, ry + 16);
+    char shortAdv[23];
+    strncpy(shortAdv, it.advice, 22);
+    shortAdv[22] = '\0';
+    canvas.print(shortAdv);
+  }
+
+  // Mini scroll indicator bar for the 4 cards (items 0..3)
+  canvas.fillRect(154, 38, 3, 60, COL_PANEL);
+  int16_t thumbY = 38 + studyScrollIdx * 16;
+  canvas.fillRect(153, thumbY, 5, 28, COL_PURPLE_LT);
+
+  // Bottom Buttons: [RESCAN] and [BACK]
+  bool selRescan = (studyFocusBtn == 1);
+  bool selBack   = (studyFocusBtn == 2);
+
+  canvas.fillRoundRect(6, 105, 76, 19, 4, selRescan ? COL_PURPLE : COL_PANEL_HI);
+  canvas.drawRoundRect(6, 105, 76, 19, 4, selRescan ? COL_WHITE : COL_PURPLE);
+  drawCenteredText("RESCAN", 44, 111, 1, COL_WHITE);
+
+  canvas.fillRoundRect(88, 105, 66, 19, 4, selBack ? COL_PURPLE : COL_PANEL);
+  canvas.drawRoundRect(88, 105, 66, 19, 4, selBack ? COL_WHITE : COL_PURPLE_DK);
+  drawCenteredText("BACK", 121, 111, 1, COL_WHITE);
+}
+
+// ============================================================================
+//  RENDERER 4: POMODORO SETUP (2 Circles + Cycles + Total Time + START)
+// ============================================================================
+void renderPomodoroSetup(unsigned long nowMs) {
+  (void)nowMs;
+  canvas.fillScreen(COL_BG);
+
+  // Header
+  canvas.fillRect(0, 0, SCREEN_W, 14, COL_PURPLE_DK);
+  drawCenteredText(pomoEditMode ? "UP/DN EDIT, PRESS OK" : "POMODORO SETUP", 80, 3, 1,
+                   pomoEditMode ? COL_LUX : COL_WHITE);
+
+  // ---- Left Circle: Focus Time ----
+  int16_t lx = 44, ly = 40, r = 23;
+  bool selFocus = (pomoSetupFocus == 0);
+  uint16_t fRing = (selFocus && pomoEditMode) ? COL_LUX : (selFocus ? COL_WHITE : COL_PURPLE);
+  canvas.fillCircle(lx, ly, r, selFocus ? COL_PANEL_HI : COL_PANEL);
+  canvas.drawCircle(lx, ly, r, fRing);
+  if (selFocus) canvas.drawCircle(lx, ly, r - 1, fRing);
+
+  char fBuf[8];
+  snprintf(fBuf, sizeof(fBuf), "%dm", pomoFocusMin);
+  drawCenteredText(fBuf, lx, ly - 9, 2, COL_WHITE);
+  drawCenteredText("FOCUS", lx, ly + 8, 1, COL_PURPLE_LT);
+
+  // ---- Right Circle: Relax Time ----
+  int16_t rx = 116, ry = 40;
+  bool selRelax = (pomoSetupFocus == 1);
+  uint16_t rRing = (selRelax && pomoEditMode) ? COL_LUX : (selRelax ? COL_WHITE : COL_PURPLE);
+  canvas.fillCircle(rx, ry, r, selRelax ? COL_PANEL_HI : COL_PANEL);
+  canvas.drawCircle(rx, ry, r, rRing);
+  if (selRelax) canvas.drawCircle(rx, ry, r - 1, rRing);
+
+  char rBuf[8];
+  snprintf(rBuf, sizeof(rBuf), "%dm", pomoRelaxMin);
+  drawCenteredText(rBuf, rx, ry - 9, 2, COL_HUMID);
+  drawCenteredText("RELAX", rx, ry + 8, 1, COL_PURPLE_LT);
+
+  // ---- Bottom Text: Cycles & Total Process Duration ----
+  bool selCyc = (pomoSetupFocus == 2);
+  if (selCyc) {
+    canvas.fillRoundRect(16, 67, 128, 14, 4, COL_PANEL_HI);
+    canvas.drawRoundRect(16, 67, 128, 14, 4, pomoEditMode ? COL_LUX : COL_WHITE);
+  }
+  char cycBuf[22];
+  snprintf(cycBuf, sizeof(cycBuf), "Cycles: %d", pomoCycles);
+  drawCenteredText(cycBuf, 80, 70, 1, selCyc ? (pomoEditMode ? COL_LUX : COL_WHITE) : COL_OFFWHITE);
+
+  uint32_t totalMins = (uint32_t)pomoCycles * (uint32_t)(pomoFocusMin + pomoRelaxMin);
+  uint32_t totH = totalMins / 60;
+  uint32_t totM = totalMins % 60;
+  char totBuf[28];
+  if (totH > 0) snprintf(totBuf, sizeof(totBuf), "Total process: %luh %02lum", totH, totM);
+  else          snprintf(totBuf, sizeof(totBuf), "Total process: %lum", totM);
+  drawCenteredText(totBuf, 80, 86, 1, COL_PURPLE_LT);
+
+  // ---- Bottom Action Buttons: [BACK] and [START] ----
+  bool selStart = (pomoSetupFocus == 3);
+  bool selBack  = (pomoSetupFocus == 4);
+
+  canvas.fillRoundRect(6, 103, 44, 20, 5, selBack ? COL_PURPLE : COL_PANEL);
+  canvas.drawRoundRect(6, 103, 44, 20, 5, selBack ? COL_WHITE : COL_PURPLE_DK);
+  drawCenteredText("BACK", 28, 109, 1, COL_WHITE);
+
+  canvas.fillRoundRect(56, 103, 98, 20, 5, selStart ? COL_PURPLE : COL_PURPLE_DK);
+  canvas.drawRoundRect(56, 103, 98, 20, 5, selStart ? COL_WHITE : COL_PURPLE_LT);
+  drawCenteredText("START", 105, 109, 1, COL_WHITE);
+}
+
+// ============================================================================
+//  RENDERER 5: POMODORO RUNNING (4 Small Gray Sensors + Main Countdown)
+// ============================================================================
+void renderPomodoroRun(unsigned long nowMs) {
+  canvas.fillScreen(COL_BLACK); // High-contrast dark background so Countdown shines
+
+  // ---- Top 2 Small Gray Sensors (Temp & Humidity) ----
+  char tMini[14], hMini[14], pMini[14], lMini[14];
+  if (envData.bmeValid) {
+    snprintf(tMini, sizeof(tMini), "T:%.1fC", envData.tempC);
+    snprintf(hMini, sizeof(hMini), "H:%.0f%%", envData.humidity);
+    snprintf(pMini, sizeof(pMini), "P:%.0fhPa", envData.pressureHpa);
+  } else {
+    snprintf(tMini, sizeof(tMini), "T:--.-C");
+    snprintf(hMini, sizeof(hMini), "H:--%%");
+    snprintf(pMini, sizeof(pMini), "P:----hPa");
+  }
+  if (envData.bhValid) snprintf(lMini, sizeof(lMini), "L:%.0flx", envData.lux);
+  else                 snprintf(lMini, sizeof(lMini), "L:--lx");
+
+  canvas.setTextSize(1);
+  canvas.setTextColor(COL_GRAY);
+  canvas.setCursor(4, 5);
+  canvas.print(tMini);
+  int16_t hw = (int16_t)strlen(hMini) * 6;
+  canvas.setCursor(156 - hw, 5);
+  canvas.print(hMini);
+  canvas.drawFastHLine(4, 16, 152, COL_DARK_GRAY);
+
+  // ---- Bottom 2 Small Gray Sensors (Pressure & Light) ----
+  canvas.drawFastHLine(4, 111, 152, COL_DARK_GRAY);
+  canvas.setTextColor(COL_GRAY);
+  canvas.setCursor(4, 116);
+  canvas.print(pMini);
+  int16_t lw = (int16_t)strlen(lMini) * 6;
+  canvas.setCursor(156 - lw, 116);
+  canvas.print(lMini);
+
+  // ---- Middle Main Countdown Figure ----
+  char phaseHdr[26];
+  snprintf(phaseHdr, sizeof(phaseHdr), "%s  |  CYC %d/%d",
+           pomoIsFocusPhase ? "FOCUS" : "RELAX", pomoCurrentCycle, pomoCycles);
+  drawCenteredText(phaseHdr, 80, 22, 1, COL_GRAY);
+
+  uint32_t mins = pomoRemainingSec / 60;
+  uint32_t secs = pomoRemainingSec % 60;
+  char timeStr[10];
+  snprintf(timeStr, sizeof(timeStr), "%02lu:%02lu", mins, secs);
+
+  // Huge centered main figure!
+  drawCenteredText(timeStr, 80, 40, 4, pomoPaused ? COL_GRAY : COL_WHITE);
+
+  // Muted progress bar underneath countdown
+  canvas.drawRoundRect(18, 80, 124, 6, 2, COL_DARK_GRAY);
+  if (pomoPhaseTotalSec > 0) {
+    float doneFrac = 1.0f - ((float)pomoRemainingSec / (float)pomoPhaseTotalSec);
+    int16_t barW = (int16_t)(constrain(doneFrac, 0.0f, 1.0f) * 120.0f);
+    if (barW > 0) {
+      canvas.fillRoundRect(20, 82, barW, 2, 1, pomoIsFocusPhase ? COL_PURPLE_LT : COL_GRAY);
+    }
+  }
+
+  if ((long)(pomoBannerUntilMs - nowMs) > 0) {
+    canvas.fillRoundRect(16, 92, 128, 15, 4, COL_PURPLE_DK);
+    drawCenteredText(pomoBannerText, 80, 96, 1, COL_WHITE);
+  } else {
+    drawCenteredText("Hold button: Pause", 80, 95, 1, COL_DARK_GRAY);
+  }
+
+  // ---- Pause Overlay Modal ----
+  if (pomoPaused) {
+    canvas.fillRoundRect(18, 28, 124, 72, 6, COL_PANEL);
+    canvas.drawRoundRect(18, 28, 124, 72, 6, COL_PURPLE_LT);
+    drawCenteredText("PAUSED", 80, 35, 2, COL_LUX);
+
+    bool rSel = (pomoPauseChoice == 0);
+    canvas.fillRoundRect(30, 56, 100, 16, 4, rSel ? COL_PURPLE : COL_PANEL_HI);
+    if (rSel) canvas.drawRoundRect(30, 56, 100, 16, 4, COL_WHITE);
+    drawCenteredText("RESUME", 80, 60, 1, COL_WHITE);
+
+    bool qSel = (pomoPauseChoice == 1);
+    canvas.fillRoundRect(30, 76, 100, 16, 4, qSel ? COL_ALERT : COL_PANEL_HI);
+    if (qSel) canvas.drawRoundRect(30, 76, 100, 16, 4, COL_WHITE);
+    drawCenteredText("QUIT TO MENU", 80, 80, 1, COL_WHITE);
+  }
+}
+
+// ============================================================================
+//  RENDERER 6: POMODORO CONGRATULATIONS SCREEN
+// ============================================================================
+void renderPomodoroDone(unsigned long nowMs) {
+  canvas.fillScreen(COL_BG);
+
+  // Twinkling celebration stars
+  for (int i = 0; i < NUM_LANDING_STARS; i++) {
+    uint8_t wave = (uint8_t)((nowMs / 12UL * landingStars[i].speed + landingStars[i].phase) & 0xFF);
+    uint8_t bri = (wave < 128) ? (120 + (wave * 135) / 128) : (120 + ((255 - wave) * 135) / 128);
+    drawStarOnCanvas(landingStars[i].x, landingStars[i].y, landingStars[i].sizeType,
+                     scaleRGB565(starPaletteColor(landingStars[i].colorIdx), bri));
+  }
+
+  canvas.fillRoundRect(14, 24, 132, 80, 8, COL_PANEL);
+  canvas.drawRoundRect(14, 24, 132, 80, 8, COL_LUX);
+
+  drawCenteredText("CONGRATULATIONS!", 80, 34, 1, COL_LUX);
+  canvas.drawFastHLine(28, 46, 104, COL_PURPLE);
+
+  char sub1[24], sub2[26];
+  snprintf(sub1, sizeof(sub1), "%d Cycles Finished!", pomoCycles);
+  snprintf(sub2, sizeof(sub2), "Focus:%dm  Relax:%dm",
+           pomoFocusMin * pomoCycles, pomoRelaxMin * pomoCycles);
+  drawCenteredText(sub1, 80, 55, 1, COL_WHITE);
+  drawCenteredText(sub2, 80, 69, 1, COL_HUMID);
+  drawCenteredText("Returning to menu...", 80, 88, 1, COL_PURPLE_LT);
+}
+
+// ============================================================================
+//  RENDERER 7: HISTORY (Focus Time, Relax Time, Cycles Done)
+// ============================================================================
+void renderHistory(unsigned long nowMs) {
+  (void)nowMs;
+  canvas.fillScreen(COL_BG);
+
+  canvas.fillRect(0, 0, SCREEN_W, 15, COL_PURPLE_DK);
+  canvas.setTextSize(1);
+  canvas.setTextColor(COL_WHITE);
+  canvas.setCursor(6, 4);
+  canvas.print("HISTORY");
+  canvas.setTextColor(sdOK ? COL_OK : COL_PURPLE_LT);
+  canvas.setCursor(sdOK ? 116 : 132, 4);
+  canvas.print(sdOK ? "SD+NVS" : "NVS");
+
+  // Card 1: Total Focus Time
+  canvas.fillRoundRect(6, 19, 148, 24, 4, COL_PANEL);
+  canvas.drawRoundRect(6, 19, 148, 24, 4, COL_PURPLE);
+  canvas.setTextColor(COL_OFFWHITE);
+  canvas.setCursor(12, 27);
+  canvas.print("Focus Time:");
+  char fStr[16];
+  snprintf(fStr, sizeof(fStr), "%luh %02lum", historyData.totalFocusMin / 60, historyData.totalFocusMin % 60);
+  int16_t fw = (int16_t)strlen(fStr) * 6;
+  canvas.setTextColor(COL_PURPLE_LT);
+  canvas.setCursor(148 - fw, 27);
+  canvas.print(fStr);
+
+  // Card 2: Total Relax Time
+  canvas.fillRoundRect(6, 46, 148, 24, 4, COL_PANEL);
+  canvas.drawRoundRect(6, 46, 148, 24, 4, COL_PURPLE);
+  canvas.setTextColor(COL_OFFWHITE);
+  canvas.setCursor(12, 54);
+  canvas.print("Relax Time:");
+  char rStr[16];
+  snprintf(rStr, sizeof(rStr), "%luh %02lum", historyData.totalRelaxMin / 60, historyData.totalRelaxMin % 60);
+  int16_t rw = (int16_t)strlen(rStr) * 6;
+  canvas.setTextColor(COL_HUMID);
+  canvas.setCursor(148 - rw, 54);
+  canvas.print(rStr);
+
+  // Card 3: Cycles Completed + Today summary
+  canvas.fillRoundRect(6, 73, 148, 24, 4, COL_PANEL);
+  canvas.drawRoundRect(6, 73, 148, 24, 4, COL_PURPLE);
+  canvas.setTextColor(COL_OFFWHITE);
+  canvas.setCursor(12, 81);
+  canvas.print("Cycles:");
+  char cStr[22];
+  snprintf(cStr, sizeof(cStr), "%lu (Today %lu)", historyData.totalCycles, historyData.todayCycles);
+  int16_t cw = (int16_t)strlen(cStr) * 6;
+  canvas.setTextColor(COL_LUX);
+  canvas.setCursor(148 - cw, 81);
+  canvas.print(cStr);
+
+  // Bottom Buttons: [BACK] and [RESET]
+  bool selBack  = (historyFocusBtn == 0);
+  bool selReset = (historyFocusBtn == 1);
+
+  canvas.fillRoundRect(6, 103, 66, 20, 4, selBack ? COL_PURPLE : COL_PANEL_HI);
+  canvas.drawRoundRect(6, 103, 66, 20, 4, selBack ? COL_WHITE : COL_PURPLE);
+  drawCenteredText("BACK", 39, 109, 1, COL_WHITE);
+
+  uint16_t rstFill = historyConfirmReset ? COL_ALERT : (selReset ? COL_PURPLE : COL_PANEL);
+  canvas.fillRoundRect(78, 103, 76, 20, 4, rstFill);
+  canvas.drawRoundRect(78, 103, 76, 20, 4, selReset ? COL_WHITE : COL_PURPLE_DK);
+  drawCenteredText(historyConfirmReset ? "CONFIRM?" : "RESET", 116, 109, 1, COL_WHITE);
+}
+
+// ============================================================================
+//  RENDERER 8: MY SCHEDULE (Uni Timetable + Mon-Thu Classes + Fri/Sat/Sun Off)
+// ============================================================================
+void renderSchedule(unsigned long nowMs) {
+  (void)nowMs;
+  canvas.fillScreen(COL_BG);
+
+  DateTime now = getNow();
+  int8_t todayTab = ((now.dayOfTheWeek() % 7) + 6) % 7; // Convert Sun=0..Sat=6 -> Mon=0..Sun=6
+  int16_t nowMins = now.hour() * 60 + now.minute();
+
+  // Header
+  canvas.fillRect(0, 0, SCREEN_W, 14, COL_PURPLE_DK);
+  canvas.setTextSize(1);
+  canvas.setTextColor(COL_WHITE);
+  canvas.setCursor(4, 3);
+  canvas.print("MY SCHEDULE");
+  canvas.setTextColor(COL_PURPLE_LT);
+  canvas.setCursor(96, 3);
+  canvas.print("[SW:BACK]");
+
+  // 7-Day Selector Tabs (MON .. SUN)
+  for (int d = 0; d < 7; d++) {
+    int16_t tx = 3 + d * 22;
+    bool active = (d == schedTab);
+    bool isToday = (d == todayTab);
+    canvas.fillRoundRect(tx, 16, 21, 13, 3, active ? COL_PURPLE : COL_PANEL);
+    if (active) canvas.drawRoundRect(tx, 16, 21, 13, 3, COL_WHITE);
+    canvas.setTextColor(active ? COL_WHITE : (d >= 4 ? COL_GRAY : COL_OFFWHITE));
+    canvas.setCursor(tx + 2, 19);
+    canvas.print(TAB_DAYS[d]);
+    if (isToday) {
+      canvas.fillRect(tx + 8, 27, 5, 2, COL_HUMID);
+    }
+  }
+
+  const ClassSlot* list = nullptr;
+  uint8_t count = 0;
+  getDaySchedule(schedTab, list, count);
+
+  // Day Off Display (Friday, Saturday, Sunday)
+  if (count == 0) {
+    canvas.fillRoundRect(10, 38, 140, 78, 8, COL_PANEL);
+    canvas.drawRoundRect(10, 38, 140, 78, 8, COL_PURPLE);
+    drawCenteredText(TAB_DAYS[schedTab], 80, 47, 1, COL_PURPLE_LT);
+    drawCenteredText("DAY OFF!", 80, 60, 2, COL_HUMID);
+    drawCenteredText("No uni lectures today.", 80, 83, 1, COL_OFFWHITE);
+    drawCenteredText("Rest or run Pomodoro!", 80, 96, 1, COL_LUX);
+    return;
+  }
+
+  // Clamp scroll offset (3 cards visible comfortably at y=33, 64, 95 -> height 28 each)
+  int8_t maxScroll = (count > 3) ? (count - 3) : 0;
+  schedScroll = constrain(schedScroll, 0, maxScroll);
+
+  // Identify NEXT upcoming class if viewing today
+  int8_t nextIdx = -1;
+  if (schedTab == todayTab) {
+    for (int i = 0; i < count; i++) {
+      int16_t sM = list[i].startHour * 60 + list[i].startMin;
+      if (nowMins < sM) {
+        nextIdx = i;
+        break;
+      }
+    }
+  }
+
+  for (int row = 0; row < 3; row++) {
+    int idx = schedScroll + row;
+    if (idx >= count) break;
+    const ClassSlot& cls = list[idx];
+    int16_t cy = 33 + row * 31;
+
+    int16_t sM = cls.startHour * 60 + cls.startMin;
+    int16_t eM = cls.endHour * 60 + cls.endMin;
+    bool isNow  = (schedTab == todayTab) && (nowMins >= sM && nowMins <= eM);
+    bool isNext = (schedTab == todayTab) && (idx == nextIdx);
+
+    uint16_t tagCol = (cls.tag == TAG_GREEN) ? COL_TAG_GREEN :
+                      (cls.tag == TAG_BLUE)  ? COL_TAG_BLUE  : COL_TAG_ORANGE;
+
+    canvas.fillRoundRect(4, cy, 148, 28, 4, isNow ? COL_PANEL_HI : COL_PANEL);
+    canvas.drawRoundRect(4, cy, 148, 28, 4, isNow ? COL_LUX : COL_PURPLE_DK);
+    canvas.fillRect(6, cy + 3, 3, 22, tagCol);
+
+    // Line 1: Time + Room + NOW/NEXT badge
+    char timeRoom[26];
+    snprintf(timeRoom, sizeof(timeRoom), "%02d:%02d-%02d:%02d",
+             cls.startHour, cls.startMin, cls.endHour, cls.endMin);
+    canvas.setTextSize(1);
+    canvas.setTextColor(isNow ? COL_LUX : COL_PURPLE_LT);
+    canvas.setCursor(12, cy + 4);
+    canvas.print(timeRoom);
+
+    if (isNow) {
+      canvas.fillRoundRect(82, cy + 2, 24, 10, 2, COL_OK);
+      canvas.setTextColor(COL_BLACK);
+      canvas.setCursor(85, cy + 4);
+      canvas.print("NOW");
+    } else if (isNext) {
+      canvas.fillRoundRect(80, cy + 2, 28, 10, 2, COL_HUMID);
+      canvas.setTextColor(COL_BLACK);
+      canvas.setCursor(83, cy + 4);
+      canvas.print("NEXT");
+    }
+
+    // Room aligned right
+    int16_t rmW = (int16_t)strlen(cls.room) * 6;
+    canvas.setTextColor(COL_OFFWHITE);
+    canvas.setCursor(149 - rmW, cy + 4);
+    canvas.print(cls.room);
+
+    // Line 2: Course Title (max 23 chars)
+    char titleFit[24];
+    strncpy(titleFit, cls.title, 23);
+    titleFit[23] = '\0';
+    canvas.setTextColor(COL_WHITE);
+    canvas.setCursor(12, cy + 16);
+    canvas.print(titleFit);
+  }
+
+  // Right scrollbar when day has > 3 classes
+  if (count > 3) {
+    canvas.fillRect(155, 34, 2, 89, COL_PANEL);
+    int16_t thumbH = max(14, (int)(89 * 3 / count));
+    int16_t thumbY = 34 + (int16_t)((89 - thumbH) * schedScroll / maxScroll);
+    canvas.fillRect(154, thumbY, 4, thumbH, COL_PURPLE_LT);
+  }
+}
+
+// ============================================================================
+//  SETUP & MAIN LOOP
+// ============================================================================
+void setup() {
+  Serial.begin(115200);
+  delay(100);
+  Serial.println(F("\n=== OLLOHYOR STUDY COMPANION BOOTING ==="));
+
+  pinMode(PIN_JOY_SW, INPUT_PULLUP);
+#if PIN_BUZZER >= 0
+  pinMode(PIN_BUZZER, OUTPUT);
+#endif
+
+  // Deselect BOTH SPI slaves before initializing either device!
+  pinMode(PIN_TFT_CS, OUTPUT);
+  digitalWrite(PIN_TFT_CS, HIGH);
+  pinMode(PIN_SD_CS, OUTPUT);
+  digitalWrite(PIN_SD_CS, HIGH);
+
+  SPI.begin(PIN_SPI_SCK, PIN_SPI_MISO, PIN_SPI_MOSI);
+
+  // Init 1.8" ST7735 TFT
+  tft.initR(TFT_INIT_TAB);
+  tft.setRotation(TFT_ROTATION);
+  tft.setSPISpeed(27000000);
+  tft.fillScreen(COL_BG);
+  canvas.setTextWrap(false);
+
+  // Init MicroSD card (non-fatal if absent)
+  digitalWrite(PIN_TFT_CS, HIGH);
+  sdOK = SD.begin(PIN_SD_CS, SPI, 4000000);
+  Serial.println(sdOK ? F("[SD] MicroSD mounted!") : F("[SD] Not present; using internal NVS."));
+
+  // Init I2C sensors & RTC
+  initSensors();
+  updateSensors(true);
+
+  // Load persisted Pomodoro history
+  loadHistory();
+
+  // Calibrate joystick resting center
+  calibrateJoystick();
+
+  // Seed hardware random quote & cosmic animations
+  uint32_t hwSeed = esp_random();
+  randomSeed(hwSeed);
+  currentQuoteIdx = (uint8_t)(hwSeed % NUM_QUOTES);
+  initStarfield();
+  initGalaxyHero();
+
+  DateTime now = getNow();
+  schedTab = ((now.dayOfTheWeek() % 7) + 6) % 7;
+  lastQuoteSwitchMs = millis();
+
+  beepTone(880, 40);
+  Serial.println(F("[READY] Send 'TIME YYYY-MM-DD HH:MM:SS' anytime to sync RTC."));
+}
+
+void loop() {
+  unsigned long nowMs = millis();
+
+  handleSerialCommands();
+  updateSensors(false);
+
+  // Log environment reading to SD card every 15 minutes if SD card is mounted
+  if (sdOK && (nowMs - lastSdEnvLogMs >= 900000UL)) {
+    lastSdEnvLogMs = nowMs;
+    appendEnvCsvToSD("AUTO_15M");
+  }
+
+  JoyDir dir = JOY_NONE;
+  bool click = false;
+  bool longPress = false;
+  pollJoystick(dir, click, longPress);
+
+  // ---------------------------------------------------------
+  // STATE MACHINE & NAVIGATION
+  // ---------------------------------------------------------
+  switch (appState) {
+    case STATE_LANDING: {
+      if (dir == JOY_LEFT) {
+        currentQuoteIdx = (currentQuoteIdx + NUM_QUOTES - 1) % NUM_QUOTES;
+        lastQuoteSwitchMs = nowMs;
+      } else if (dir == JOY_RIGHT) {
+        currentQuoteIdx = (currentQuoteIdx + 1) % NUM_QUOTES;
+        lastQuoteSwitchMs = nowMs;
+      }
+      if (click) {
+        menuFocus = 0;
+        scrollY = 0.0f;
+        targetScrollY = 0.0f;
+        appState = STATE_MAIN_MENU;
+      }
+      renderLanding(nowMs);
+      break;
+    }
+
+    case STATE_MAIN_MENU: {
+      const float scrollStops[7] = {0.0f, 128.0f, 256.0f, 280.0f, 304.0f, 320.0f, 324.0f};
+
+      if (dir == JOY_DOWN && menuFocus < 6) {
+        menuFocus++;
+      } else if (dir == JOY_UP && menuFocus > 0) {
+        menuFocus--;
+      }
+      targetScrollY = scrollStops[menuFocus];
+
+      if (longPress) {
+        appState = STATE_LANDING;
+      } else if (click) {
+        if (menuFocus == 0) {
+          menuFocus = 1; // Quick jump down to Environment Monitor
+          targetScrollY = scrollStops[1];
+        } else if (menuFocus == 1) {
+          menuFocus = 2; // Quick jump down to Menu options
+          targetScrollY = scrollStops[2];
+        } else if (menuFocus == 2) {
+          appState = STATE_STUDY_PLACE;
+          startStudyScan();
+        } else if (menuFocus == 3) {
+          pomoSetupFocus = 0;
+          pomoEditMode = false;
+          appState = STATE_POMODORO_SETUP;
+        } else if (menuFocus == 4) {
+          historyFocusBtn = 0;
+          historyConfirmReset = false;
+          appState = STATE_HISTORY;
+        } else if (menuFocus == 5) {
+          DateTime dt = getNow();
+          schedTab = ((dt.dayOfTheWeek() % 7) + 6) % 7;
+          schedScroll = 0;
+          appState = STATE_SCHEDULE;
+        } else if (menuFocus == 6) {
+          appState = STATE_LANDING;
+        }
+      }
+      renderMainMenu(nowMs);
+      break;
+    }
+
+    case STATE_STUDY_PLACE: {
+      if (!studyScanning) {
+        if (dir == JOY_DOWN) {
+          if (studyFocusBtn == 0 && studyScrollIdx < 2) studyScrollIdx++;
+          else studyFocusBtn = 1;
+        } else if (dir == JOY_UP) {
+          if (studyFocusBtn > 0) studyFocusBtn = 0;
+          else if (studyScrollIdx > 0) studyScrollIdx--;
+        } else if (dir == JOY_LEFT) {
+          studyFocusBtn = 1; // RESCAN
+        } else if (dir == JOY_RIGHT) {
+          studyFocusBtn = 2; // BACK
+        }
+
+        if (longPress) {
+          appState = STATE_MAIN_MENU;
+        } else if (click) {
+          if (studyFocusBtn == 2) {
+            appState = STATE_MAIN_MENU;
+          } else {
+            startStudyScan();
+          }
+        }
+      } else if (longPress) {
+        studyScanning = false;
+        appState = STATE_MAIN_MENU;
+      }
+      renderStudyPlace(nowMs);
+      break;
+    }
+
+    case STATE_POMODORO_SETUP: {
+      if (pomoEditMode) {
+        if (dir == JOY_UP || dir == JOY_RIGHT) {
+          if (pomoSetupFocus == 0 && pomoFocusMin < 90) pomoFocusMin += (pomoFocusMin < 5 ? 1 : 5);
+          else if (pomoSetupFocus == 1 && pomoRelaxMin < 30) pomoRelaxMin++;
+          else if (pomoSetupFocus == 2 && pomoCycles < 12) pomoCycles++;
+        } else if (dir == JOY_DOWN || dir == JOY_LEFT) {
+          if (pomoSetupFocus == 0 && pomoFocusMin > 1) pomoFocusMin -= (pomoFocusMin <= 5 ? 1 : 5);
+          else if (pomoSetupFocus == 1 && pomoRelaxMin > 1) pomoRelaxMin--;
+          else if (pomoSetupFocus == 2 && pomoCycles > 1) pomoCycles--;
+        }
+        if (click || longPress) {
+          pomoEditMode = false;
+        }
+      } else {
+        if (dir == JOY_RIGHT) {
+          if (pomoSetupFocus == 0) pomoSetupFocus = 1;
+          else if (pomoSetupFocus == 4) pomoSetupFocus = 3;
+        } else if (dir == JOY_LEFT) {
+          if (pomoSetupFocus == 1) pomoSetupFocus = 0;
+          else if (pomoSetupFocus == 3) pomoSetupFocus = 4;
+        } else if (dir == JOY_DOWN) {
+          if (pomoSetupFocus <= 1) pomoSetupFocus = 2;
+          else if (pomoSetupFocus == 2) pomoSetupFocus = 3;
+        } else if (dir == JOY_UP) {
+          if (pomoSetupFocus == 2) pomoSetupFocus = 0;
+          else if (pomoSetupFocus >= 3) pomoSetupFocus = 2;
+        }
+
+        if (longPress) {
+          appState = STATE_MAIN_MENU;
+        } else if (click) {
+          if (pomoSetupFocus <= 2) {
+            pomoEditMode = true;
+          } else if (pomoSetupFocus == 3) {
+            startPomodoroSession();
+          } else {
+            appState = STATE_MAIN_MENU;
+          }
+        }
+      }
+      renderPomodoroSetup(nowMs);
+      break;
+    }
+
+    case STATE_POMODORO_RUN: {
+      // Tick timer every 1000ms while not paused
+      if (!pomoPaused) {
+        if (longPress) {
+          pomoPaused = true;
+          pomoPauseChoice = 0;
+        } else if (nowMs - pomoLastTickMs >= 1000UL) {
+          pomoLastTickMs += 1000UL;
+          if (nowMs - pomoLastTickMs > 2000UL) pomoLastTickMs = nowMs;
+
+          if (pomoRemainingSec > 0) {
+            pomoRemainingSec--;
+          }
+          if (pomoRemainingSec == 0) {
+            if (pomoIsFocusPhase) {
+              // Completed a Focus phase -> record Focus minutes immediately!
+              historyData.totalFocusMin += (uint32_t)pomoFocusMin;
+              historyData.todayFocusMin += (uint32_t)pomoFocusMin;
+              saveHistory();
+
+              pomoIsFocusPhase = false;
+              pomoPhaseTotalSec = (uint32_t)pomoRelaxMin * 60UL;
+              pomoRemainingSec  = pomoPhaseTotalSec;
+              pomoBannerUntilMs = nowMs + 1800;
+              snprintf(pomoBannerText, sizeof(pomoBannerText), "RELAX TIME!");
+              beepTone(1046, 120);
+            } else {
+              // Completed a Relax phase -> full cycle done!
+              historyData.totalRelaxMin += (uint32_t)pomoRelaxMin;
+              historyData.totalCycles++;
+              historyData.todayCycles++;
+              saveHistory();
+              appendPomoCsvToSD((uint16_t)pomoFocusMin, (uint16_t)pomoRelaxMin, 1);
+
+              if (pomoCurrentCycle < pomoCycles) {
+                pomoCurrentCycle++;
+                pomoIsFocusPhase = true;
+                pomoPhaseTotalSec = (uint32_t)pomoFocusMin * 60UL;
+                pomoRemainingSec  = pomoPhaseTotalSec;
+                pomoBannerUntilMs = nowMs + 1800;
+                snprintf(pomoBannerText, sizeof(pomoBannerText), "CYCLE %d: FOCUS!", pomoCurrentCycle);
+                beepTone(1318, 120);
+              } else {
+                // All cycles finished!
+                pomoDoneStartMs = nowMs;
+                beepTone(1568, 180);
+                appState = STATE_POMODORO_DONE;
+              }
+            }
+          }
+        }
+      } else {
+        // Paused dialog controls
+        if (dir == JOY_UP || dir == JOY_DOWN) {
+          pomoPauseChoice = (pomoPauseChoice == 0) ? 1 : 0;
+        }
+        if (longPress) {
+          pomoPaused = false;
+          pomoLastTickMs = nowMs;
+        } else if (click) {
+          if (pomoPauseChoice == 0) {
+            pomoPaused = false;
+            pomoLastTickMs = nowMs;
+          } else {
+            appState = STATE_MAIN_MENU;
+          }
+        }
+      }
+      renderPomodoroRun(nowMs);
+      break;
+    }
+
+    case STATE_POMODORO_DONE: {
+      renderPomodoroDone(nowMs);
+      if (click || (nowMs - pomoDoneStartMs >= 3800UL)) {
+        appState = STATE_MAIN_MENU;
+      }
+      break;
+    }
+
+    case STATE_HISTORY: {
+      if (dir == JOY_LEFT) {
+        historyFocusBtn = 0;
+        historyConfirmReset = false;
+      } else if (dir == JOY_RIGHT) {
+        historyFocusBtn = 1;
+      }
+      if (longPress) {
+        historyConfirmReset = false;
+        appState = STATE_MAIN_MENU;
+      } else if (click) {
+        if (historyFocusBtn == 0) {
+          historyConfirmReset = false;
+          appState = STATE_MAIN_MENU;
+        } else {
+          if (!historyConfirmReset) {
+            historyConfirmReset = true;
+          } else {
+            historyData.totalFocusMin = 0;
+            historyData.totalRelaxMin = 0;
+            historyData.totalCycles = 0;
+            historyData.todayFocusMin = 0;
+            historyData.todayCycles = 0;
+            saveHistory();
+            historyConfirmReset = false;
+            historyFocusBtn = 0;
+          }
+        }
+      }
+      renderHistory(nowMs);
+      break;
+    }
+
+    case STATE_SCHEDULE: {
+      if (dir == JOY_RIGHT) {
+        schedTab = (schedTab + 1) % 7;
+        schedScroll = 0;
+      } else if (dir == JOY_LEFT) {
+        schedTab = (schedTab + 6) % 7;
+        schedScroll = 0;
+      } else if (dir == JOY_DOWN) {
+        schedScroll++;
+      } else if (dir == JOY_UP) {
+        if (schedScroll > 0) schedScroll--;
+      }
+      if (click || longPress) {
+        appState = STATE_MAIN_MENU;
+      }
+      renderSchedule(nowMs);
+      break;
+    }
+  }
+
+  // Push complete off-screen RGB565 frame buffer to ST7735 display (zero flicker!)
+  digitalWrite(PIN_SD_CS, HIGH);
+  tft.drawRGBBitmap(0, 0, canvas.getBuffer(), SCREEN_W, SCREEN_H);
+
+  // Stream live state + sensors + joystick telemetry to USB Dashboard (~13 Hz)
+  emitDashboardTelemetry(nowMs);
+
+  delay(28); // ~30-35 FPS smooth cosmic animations
+}
